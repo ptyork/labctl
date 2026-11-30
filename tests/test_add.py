@@ -25,7 +25,7 @@ from labctl.adopt import (
 from labctl.cli import cli, menu
 from labctl.cli.commands import add as add_module
 from labctl.collect import OnNode
-from labctl.remote import MARK
+from labctl.remote import MARK, node_remote
 from labctl.repo import ConfigRepo, TagInfo
 from labctl.runtime import Container
 from labctl.settings import LAB_CONFIG_ENV, Secrets, Settings
@@ -455,3 +455,27 @@ def test_forget_a_node_that_is_gone(lab: Path, monkeypatch: pytest.MonkeyPatch) 
     result = run(cli.main, ["remove", "cirdan", "--forget", "--yes"])
     assert result.exit_code == 0 and not (lab / "nodes/cirdan").exists()
     assert repo.retiring(["frodo", "bilbo"]) == []
+
+
+def test_ssh_user_is_used_and_written(lab: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr(add_module, "_check_node", lambda node: seen.append(node_remote(node).user))
+    args = ["--deploy-dir", "/mnt/zconfig/docker", "--appdata-dir", "/mnt/zconfig/appdata"]
+    add("samwise", "--ssh-user", "root", *args)
+    assert seen == ["root"]  # add's own read of the node logs in as root
+    assert (lab / "nodes/samwise/node.env").read_text() == (
+        "DEPLOY_DIR=/mnt/zconfig/docker\nAPPDATA_DIR=/mnt/zconfig/appdata\nSSH_USER=root\n"
+    )
+
+
+def test_ssh_user_must_be_a_user_name(lab: Path) -> None:
+    result = add("samwise", "--ssh-user", "-oProxyCommand=x", "--deploy-dir", "/d", ok=False)
+    assert "--ssh-user: '-oProxyCommand=x' is not a user name" in result.output
+    assert not (lab / "nodes/samwise").exists()
+
+
+def test_every_command_sets_the_nodes_ssh_users(lab: Path) -> None:
+    with (lab / "nodes/frodo/node.env").open("a") as out:
+        out.write("SSH_USER=root\n")
+    add("aragorn", "--deploy-dir", "/opt/docker", "--appdata-dir", "/opt/appdata")
+    assert node_remote("frodo").user == "root" and node_remote("bilbo").user == ""

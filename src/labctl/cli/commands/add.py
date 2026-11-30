@@ -29,7 +29,8 @@ from labctl.cli.render import render_checked
 from labctl.click import DebugOptions
 from labctl.compose import ComposeError
 from labctl.console import console
-from labctl.remote import Remote, RemoteError
+from labctl.envfile import ssh_user_problem
+from labctl.remote import Remote, RemoteError, use_ssh_user
 from labctl.repo import Applied, ConfigRepo, RepoError
 from labctl.settings import Settings, SettingsError
 from labctl.text import plural
@@ -44,6 +45,12 @@ from labctl.validate import check_new_node
     metavar="DIR",
     help="APPDATA_DIR: the services' data, migrated with them (may start with $DEPLOY_DIR).",
 )
+@click.option(
+    "--ssh-user",
+    metavar="USER",
+    default="",
+    help="The ssh user (SSH_USER in node.env), when not ~/.ssh/config's.",
+)
 @click.option("--no-import", is_flag=True, help="Start the node empty, though it runs stacks.")
 @click.option(
     "--no-restore",
@@ -55,14 +62,17 @@ def add_cmd(
     name: str,
     deploy_dir: str | None,
     appdata_dir: str | None,
+    ssh_user: str,
     no_import: bool,
     no_restore: bool,
     **kwargs: Any,
 ) -> None:
     """Add a node to the lab config, taking in the stacks it already runs.
 
-    NAME is the node's ssh host. A node the lab config had before (removed, or retired) gets its
-    folder back as its last apply had it (asked in a terminal; --no-restore adds it anew).
+    NAME is the node's ssh host; --ssh-user logs in as USER instead of ~/.ssh/config's user, now
+    and for every later run (SSH_USER in node.env). A node the lab config had before (removed, or
+    retired) gets its folder back as its last apply had it (asked in a terminal; --no-restore adds
+    it anew).
     Otherwise, in a terminal, asks for DEPLOY_DIR and APPDATA_DIR, offering what the node runs
     suggests; with no terminal, pass both (nothing is guessed). The stack files at the top of
     DEPLOY_DIR are copied into nodes/NAME, with what they refer to, and their .env becomes
@@ -72,6 +82,8 @@ def add_cmd(
     settings = load_settings()
     if not valid_name(name):
         raise click.ClickException(f"'{name}' cannot be a node name")
+    if ssh_user and ssh_user_problem(ssh_user):
+        raise click.ClickException(f"--ssh-user: {ssh_user_problem(ssh_user)}")
     nodes_dir = settings.nodes_dir
     folder = nodes_dir / name
     if folder.exists() and any(folder.iterdir()):
@@ -82,7 +94,7 @@ def add_cmd(
         past = None if no_restore else last_applied_folder(repo, nodes_dir, name)
     except (SettingsError, RepoError) as exc:
         raise click.ClickException(str(exc)) from exc
-    if past is not None and _restore(repo, past, folder, deploy_dir or appdata_dir):
+    if past is not None and _restore(repo, past, folder, deploy_dir or appdata_dir or ssh_user):
         _validate(settings, name)
         return
     if not is_terminal() and not (deploy_dir and appdata_dir):
@@ -91,6 +103,7 @@ def add_cmd(
             "where the stacks or the data go)"
         )
 
+    use_ssh_user(name, ssh_user)
     try:
         host = _check_node(name)
         usable = host is not None and host.docker and bool(host.compose)
@@ -127,6 +140,7 @@ def add_cmd(
                 None if no_import else host,
                 others,
                 _ask_secrets if is_terminal() else None,
+                ssh_user,
             )
         except (RemoteError, ComposeError) as exc:
             raise click.ClickException(str(exc)) from exc
@@ -160,8 +174,8 @@ def _restore(
             return False
     if dirs_given:
         raise click.ClickException(
-            f"{path} comes back from {applied.tag}, with its own DEPLOY_DIR and APPDATA_DIR; pass "
-            "--no-restore to add the node anew"
+            f"{path} comes back from {applied.tag}, with its own node.env (DEPLOY_DIR, "
+            "APPDATA_DIR, SSH_USER); pass --no-restore to add the node anew"
         )
     try:
         repo.restore_path(applied.commit, path)

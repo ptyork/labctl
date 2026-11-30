@@ -10,6 +10,8 @@ from rich.markup import escape
 
 from labctl.cli import menu
 from labctl.console import console
+from labctl.envfile import EnvError, ssh_users
+from labctl.remote import set_ssh_users
 from labctl.settings import (
     LAB_CONFIG_ENV,
     SETTINGS,
@@ -74,7 +76,7 @@ def load_settings() -> Settings:
     """Settings for a command. With no usable lab config, a terminal is asked to choose one (and
     it is saved to labctl.toml); anywhere else that is an error."""
     try:
-        return Settings.load()
+        return _with_ssh_users(Settings.load())
     except LabConfigUnset as exc:
         if not sys.stdin.isatty():
             raise click.ClickException(
@@ -93,9 +95,22 @@ def load_settings() -> Settings:
     except SettingsError as exc:
         raise click.ClickException(str(exc)) from exc
     try:
-        return Settings.load()
+        return _with_ssh_users(Settings.load())
     except SettingsError as exc:
         raise click.ClickException(str(exc)) from exc
+
+
+def _with_ssh_users(settings: Settings) -> Settings:
+    """The nodes' ssh users (SSH_USER) set for this run; the settings, for chaining."""
+    try:
+        nodes = settings.node_names()
+    except SettingsError:
+        return settings  # no nodes/: the command says so where it matters
+    try:
+        set_ssh_users(ssh_users(settings.nodes_dir, nodes))
+    except EnvError as exc:
+        raise click.ClickException(str(exc)) from exc
+    return settings
 
 
 def edit_setting(setting: Setting, current: str) -> str | None:

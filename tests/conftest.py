@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from labctl.remote import Unreachable
+from labctl.remote import Unreachable, set_ssh_users
 from labctl.repo import ConfigRepo
 from labctl.settings import Settings
 
@@ -50,6 +50,15 @@ def make_repo() -> MakeRepo:
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(lab_config=tmp_path / "repo", config_dir=tmp_path / "config")
+
+
+@pytest.fixture(autouse=True)
+def no_ssh_users() -> Iterator[None]:
+    """No node has an ssh user from the lab config, before or after a test (commands set them
+    for the whole process)."""
+    set_ssh_users({})
+    yield
+    set_ssh_users({})
 
 
 @pytest.fixture(autouse=True)

@@ -23,6 +23,10 @@ PLACEHOLDER_PREFIX = "/labctl-missing/"
 VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _REF = re.compile(rf"\$(?:({VAR_NAME.pattern})|\{{({VAR_NAME.pattern})\}})")
 
+# The node's ssh user, when ~/.ssh/config's is not the one (labctl.remote.set_ssh_users).
+SSH_USER = "SSH_USER"
+_USER_NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*")
+
 # (node, variable, is_secret, suggested value or "") -> value, or None to leave a placeholder.
 Prompt = Callable[[str, str, bool, str], str | None]
 
@@ -232,3 +236,30 @@ def _expand(key: str, merged: Mapping[str, str], seen: frozenset[str] = frozense
         return _expand(name, merged, seen | {key}) if name in merged else match.group(0)
 
     return _REF.sub(replace, merged[key])
+
+
+def ssh_user_problem(user: str) -> str:
+    """Why ``user`` cannot be an ssh user name ("" when it can)."""
+    if _USER_NAME.fullmatch(user):
+        return ""
+    return f"'{user}' is not a user name"
+
+
+def ssh_users(nodes_dir: Path, nodes: Iterable[str]) -> dict[str, str]:
+    """
+    The ssh user of each node whose env gives one (SSH_USER, from node.env or nodes/_shared).
+
+    Raises:
+        EnvError:
+            A value that is not a user name.
+    """
+    users = {}
+    for node in nodes:
+        user = preview_env(nodes_dir, node).get(SSH_USER, "").strip()
+        if not user:
+            continue
+        problem = ssh_user_problem(user)
+        if problem:
+            raise EnvError(f"{node}: {SSH_USER}: {problem}")
+        users[node] = user
+    return users

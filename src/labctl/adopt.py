@@ -38,7 +38,7 @@ from labctl.bundle import (
 from labctl.changes import SECRET_NAME
 from labctl.collect import compose_may_need, read_node
 from labctl.compose import ComposeError
-from labctl.envfile import SECRET, node_env_file, parse_env, read_sources
+from labctl.envfile import SECRET, SSH_USER, node_env_file, parse_env, read_sources
 from labctl.layout import HOME_POINTER
 from labctl.remote import MARK, Remote, node_remote, sections
 from labctl.repo import Applied, ConfigRepo
@@ -495,6 +495,7 @@ def add_node(
     host: Host | None,
     others: Sequence[str],
     ask_secrets: Callable[[Sequence[str]], list[str]] | None = None,
+    ssh_user: str = "",
 ) -> Added:
     """
     Write nodes/NAME: node.env with its dirs, and the stacks the node runs (else an empty compose
@@ -516,6 +517,8 @@ def add_node(
         ask_secrets (Callable[[Sequence[str]], list[str]] | None):
             Given the imported .env keys that look like secrets, returns those to keep in
             secrets.toml; None keeps them all in node.env.
+        ssh_user (str):
+            The node's ssh user, written to node.env as SSH_USER ("": none, ~/.ssh/config's).
 
     Returns:
         Added:
@@ -558,11 +561,15 @@ def add_node(
         looks = [key for key, value in env.items() if value and SECRET_NAME.search(key)]
         secret = ask_secrets(looks) if ask_secrets else []
         _write_folder(
-            nodes_dir, others, name, deploy_dir, appdata_dir, imported if stacks else None
+            nodes_dir,
+            others,
+            name,
+            {DEPLOY: deploy_dir, APPDATA: appdata_dir, SSH_USER: ssh_user},
+            imported if stacks else None,
         )
     shared, _ = read_sources(nodes_dir, name)
     known = {key: value for values in shared for key, value in values.items()}
-    lines = env_lines(env, known, secret, REQUIRED_VARS)
+    lines = env_lines(env, known, secret, (*REQUIRED_VARS, SSH_USER) if ssh_user else REQUIRED_VARS)
     if lines:
         with node_env_file(nodes_dir, name).open("a", encoding="utf-8") as out:
             out.write("\n" + "".join(f"{line}\n" for line in lines))
@@ -595,16 +602,15 @@ def _write_folder(
     nodes_dir: Path,
     others: Sequence[str],
     name: str,
-    deploy_dir: str,
-    appdata_dir: str,
+    values: Mapping[str, str],
     imported: Imported | None,
 ) -> None:
-    """nodes/NAME: node.env with the dirs, and the stack files imported (else a compose file
-    whose project name follows the other nodes')."""
+    """nodes/NAME: node.env with ``values`` (empty ones left out), and the stack files imported
+    (else a compose file whose project name follows the other nodes')."""
     folder = nodes_dir / name
     folder.mkdir(parents=True, exist_ok=True)
     node_env_file(nodes_dir, name).write_text(
-        f"{DEPLOY}={deploy_dir}\n{APPDATA}={appdata_dir}\n", encoding="utf-8"
+        "".join(f"{key}={value}\n" for key, value in values.items() if value), encoding="utf-8"
     )
     if imported is not None:
         for path in imported.files:

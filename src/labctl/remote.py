@@ -1,13 +1,15 @@
 """Running commands locally or on nodes over the system ssh.
 
-Each node's ssh alias is its node name; user, port, keys and so on come from ~/.ssh/config.
-Where OpenSSH supports it (not native Windows), connections are shared: the first call to a node
-opens a master connection and later calls reuse it.
+Each node's ssh alias is its node name; port, keys and so on come from ~/.ssh/config. The user
+does too, unless the lab config gives the node one (SSH_USER in its env: ``set_ssh_users``), which
+wins (``ssh -l``). Where OpenSSH supports it (not native Windows), connections are shared: the
+first call to a node opens a master connection and later calls reuse it.
 
-Every call runs in batch mode: nothing ever prompts. A node that wants a password or 2FA (ssh
-refuses the batch login, and the node offers `password` or `keyboard-interactive`) gets, in a
-terminal, its master opened with ssh's own prompt, once per run; the call is then made again
-through it. Nothing is stored: the master closes with the run (``close_all``).
+Every call runs in batch mode: nothing ever prompts. A node whose batch login is refused (it wants
+a password or 2FA, or the key has a passphrase and no agent holds it) gets, in a terminal, its
+master opened with ssh's own prompts, once per run; the call is then made again through it. That
+master stays open for the run (up to LOGIN_PERSIST idle), so a run that waits at a question does
+not lose it. Nothing is stored: the master closes with the run (``close_all``).
 """
 
 from __future__ import annotations
@@ -31,6 +33,9 @@ CONNECT_TIMEOUT = 10
 # Shared connections: where their sockets are, and how long one outlives its last use (seconds).
 CONTROL_PATH = "~/.ssh/labctl-%C"
 CONTROL_PERSIST = 120
+# A master opened with a prompt: kept while the run lasts (closed by close_all), at most this
+# long idle should the run end without closing it.
+LOGIN_PERSIST = "1h"
 
 # Starts a section line in a script's output: "@@LABCTL@@ <section name>".
 MARK = "@@LABCTL@@"
@@ -99,6 +104,7 @@ class Remote:
     host: str
     local: bool = False
     connect_timeout: int = CONNECT_TIMEOUT  # seconds ssh waits for the connection
+    user: str = ""  # the ssh user (``-l``); "": ~/.ssh/config's
 
     def argv(self, command: str, tty: bool = False) -> list[str]:
         """The argv running a shell command on the node."""
@@ -108,7 +114,7 @@ class Remote:
             "ssh",
             *_ssh_options(self.connect_timeout),
             *(["-t"] if tty else []),
-            self.host,
+            *_destination(self.host, self.user),
             command,
         ]
 
@@ -116,7 +122,7 @@ class Remote:
         """After a failed call: whether a login was asked for, so the call can be made again."""
         if self.local or code != 255 or not wants_login(stderr):
             return False
-        return login(self.host, self.connect_timeout)
+        return login(self.host, self.connect_timeout, self.user)
 
     def _unreachable(self, code: int, stderr: str) -> None:
         if code == 255 and not self.local:
@@ -204,7 +210,14 @@ class Remote:
         argv = (
             self.argv(command)
             if self.local
-            else ["ssh", *_ssh_options(self.connect_timeout), "-tt", "-q", self.host, command]
+            else [
+                "ssh",
+                *_ssh_options(self.connect_timeout),
+                "-tt",
+                "-q",
+                *_destination(self.host, self.user),
+                command,
+            ]
         )
         return subprocess.Popen(
             argv,
@@ -221,7 +234,10 @@ class Remote:
         if os.name == "nt":
             return
         for host in hosts:
-            subprocess.run(["ssh", *_ssh_options(), "-O", "exit", host], capture_output=True)
+            destination = _destination(host, _ssh_users.get(host, ""))
+            subprocess.run(
+                ["ssh", *_ssh_options(), "-O", "exit", *destination], capture_output=True
+            )
 
 
 def relay(source: Remote, read: Sequence[str], target: Remote, write: Sequence[str]) -> None:
@@ -244,9 +260,33 @@ def _log_failure(where: str, code: int, stderr: str) -> None:
         logger.debug("%s: exit %d: %s", where, code, stderr.strip())
 
 
+# The ssh user of each node that the lab config gives one (SSH_USER); others use ~/.ssh/config's.
+_ssh_users: dict[str, str] = {}
+
+
+def set_ssh_users(users: Mapping[str, str]) -> None:
+    """The ssh user of each node, for this run (replacing what was set; "" or absent: none)."""
+    _ssh_users.clear()
+    _ssh_users.update({node: user for node, user in users.items() if user})
+
+
+def use_ssh_user(node: str, user: str) -> None:
+    """Set (or, with "", clear) one node's ssh user for this run."""
+    if user:
+        _ssh_users[node] = user
+    else:
+        _ssh_users.pop(node, None)
+
+
 def node_remote(node: str, connect_timeout: int = CONNECT_TIMEOUT) -> Remote:
     """The node's shell. The node named like this machine (ignoring case) is run locally."""
-    return Remote(node, node.lower() == socket.gethostname().lower(), connect_timeout)
+    local = node.lower() == socket.gethostname().lower()
+    return Remote(node, local, connect_timeout, "" if local else _ssh_users.get(node, ""))
+
+
+def _destination(host: str, user: str) -> list[str]:
+    """ssh's arguments naming the node: its alias, and the user when one is set."""
+    return ["-l", user, host] if user else [host]
 
 
 def _ssh_options(connect_timeout: int = CONNECT_TIMEOUT) -> list[str]:
@@ -277,24 +317,25 @@ _DENIED = re.compile(r"Permission denied \(([^)]*)\)")
 
 
 def wants_login(stderr: str) -> bool:
-    """Whether ssh refused a batch login that a person could complete: the node offers a password
-    or keyboard-interactive (2FA) login."""
-    match = _DENIED.search(stderr)
-    if match is None:
-        return False
-    return bool({"password", "keyboard-interactive"} & set(match[1].split(",")))
+    """Whether ssh refused a batch login that a person might complete: a password or 2FA, or a
+    key's passphrase (a refusal naming only `publickey` may be a key no agent holds; ssh asks for
+    its passphrase, or fails at once when it has nothing to ask)."""
+    return _DENIED.search(stderr) is not None
 
 
-def login(host: str, connect_timeout: int = CONNECT_TIMEOUT) -> bool:
+def login(host: str, connect_timeout: int = CONNECT_TIMEOUT, user: str = "") -> bool:
     """
-    Open ``host``'s shared connection with ssh's own prompts (password, 2FA), once per run and only
-    in a terminal; later batch calls go through it. Nothing is stored.
+    Open ``host``'s shared connection with ssh's own prompts (password, 2FA, a key's passphrase),
+    once per run and only in a terminal; later batch calls go through it. It stays open for the
+    run (``close_all`` ends it; LOGIN_PERSIST idle at most). Nothing is stored.
 
     Args:
         host (str):
             The node's ssh alias.
         connect_timeout (int):
             Seconds ssh waits for the node (default: CONNECT_TIMEOUT).
+        user (str):
+            The ssh user ("": ~/.ssh/config's).
 
     Returns:
         bool:
@@ -302,11 +343,12 @@ def login(host: str, connect_timeout: int = CONNECT_TIMEOUT) -> bool:
     """
     if os.name == "nt" or not (sys.stdin.isatty() and sys.stderr.isatty()):
         return False
+    who = f"{user}@{host}" if user else host
     with _login_lock:
-        if host in _asked:
-            return _master_open(host)
-        _asked.add(host)
-        print(f"{host}: ssh asks for a login (kept for this run only)", file=sys.stderr)
+        if who in _asked:
+            return _master_open(host, user)
+        _asked.add(who)
+        print(f"{who}: ssh asks for a login (kept for this run only)", file=sys.stderr)
         proc = subprocess.run(
             [
                 "ssh",
@@ -317,16 +359,17 @@ def login(host: str, connect_timeout: int = CONNECT_TIMEOUT) -> bool:
                 "-o",
                 f"ControlPath={CONTROL_PATH}",
                 "-o",
-                f"ControlPersist={CONTROL_PERSIST}",
+                f"ControlPersist={LOGIN_PERSIST}",
                 "-fN",
-                host,
+                *_destination(host, user),
             ]
         )
         return proc.returncode == 0
 
 
-def _master_open(host: str) -> bool:
+def _master_open(host: str, user: str = "") -> bool:
     proc = subprocess.run(
-        ["ssh", "-o", f"ControlPath={CONTROL_PATH}", "-O", "check", host], capture_output=True
+        ["ssh", "-o", f"ControlPath={CONTROL_PATH}", "-O", "check", *_destination(host, user)],
+        capture_output=True,
     )
     return proc.returncode == 0
