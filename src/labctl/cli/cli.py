@@ -14,6 +14,7 @@ from .commands import (
     plan_cmd,
     ports_cmd,
     remove_cmd,
+    run_cmd,
     secrets_cmd,
     settings_cmd,
     status_cmd,
@@ -43,6 +44,7 @@ main.add_command(archive_cmd)
 main.add_command(ports_cmd)
 main.add_command(history_cmd)
 main.add_command(unlock_cmd)
+main.add_command(run_cmd)
 
 
 if __name__ == "__main__":

@@ -5,9 +5,14 @@ labctl.toml (or $LABCTL_CONFIG_FILE):
     [global]
     lab_config = "/home/paul/dev/homelab/docker"
 
+    [scripts]
+    infra = "/home/paul/dev/homelab/infra/scripts"
+
 lab_config is the lab config: the folder that describes the lab (nodes/ and what they run), the root
 of its own git repository. $LABCTL_LAB_CONFIG overrides it. With neither, a terminal is asked to
 choose one (cli.common.load_settings); `labctl init` sets one up.
+
+[scripts] names the folders `labctl run` finds the lab's own scripts in (labctl.scripts).
 
 secrets.toml, next to it: a [global] table and [nodes.<node>] overrides.
 
@@ -76,8 +81,19 @@ def read_config(path: Path) -> dict[str, str]:
     return _strings(_read_toml(path).get("global", {}))
 
 
+def read_scripts(path: Path) -> dict[str, str]:
+    """The [scripts] table: a folder's short name -> its path; empty when there is none."""
+    return _strings(_read_toml(path).get("scripts", {}))
+
+
 def write_config(path: Path, values: Mapping[str, str]) -> None:
-    _write_tables(path, {"global": values})
+    """Write VALUES as the [global] table, keeping the file's other tables ([scripts])."""
+    others = {
+        name: _strings(table)
+        for name, table in _read_toml(path).items()
+        if name != "global" and isinstance(table, dict)
+    }
+    _write_tables(path, {"global": values, **others})
 
 
 def check_value(setting: Setting, value: str) -> str | None:

@@ -37,6 +37,7 @@ labctl is pre-alpha: commands and file layouts may still change without notice.
 | `discard` | Undo the changes no apply has committed (kept in a git stash). |
 | `history list\|show\|diff\|restore` | The applies, and going back to one. |
 | `node status\|up\|down\|restart\|update\|logs\|prune` | Compose commands on the deployed stacks. |
+| `run [[FOLDER] NAME [ARGS]...]` | Run one of the lab's own scripts (labctl.toml's `[scripts]` folders) from anywhere, or list them. |
 | `ports [NODE...]` | The host ports in use, those the lab config wants, and clashes. |
 | `archive list\|prune` | See and prune what apply archived on the nodes. |
 | `unlock NODE` | Remove the lock an interrupted apply left behind. |

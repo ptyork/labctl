@@ -8,6 +8,7 @@ from .plan import apply_cmd as apply_cmd
 from .plan import plan_cmd as plan_cmd
 from .ports import ports_cmd as ports_cmd
 from .remove import remove_cmd as remove_cmd
+from .run import run_cmd as run_cmd
 from .secrets import secrets_cmd as secrets_cmd
 from .settings import settings_cmd as settings_cmd
 from .status import status_cmd as status_cmd
