@@ -6,7 +6,7 @@ import pytest
 from click.testing import CliRunner
 
 from labctl.cli import main
-from labctl.scripts import ScriptError, Scripts, describe, load, scan
+from labctl.scripts import ScriptError, Scripts, describe, header, load, scan
 from labctl.settings import read_config, read_scripts, write_config
 
 
@@ -114,6 +114,29 @@ def test_long_description_is_cut(tmp_path: Path) -> None:
     assert len(text) == 120 and text.endswith("…")
 
 
+def test_header_whole_comment_layout_kept(tmp_path: Path) -> None:
+    text = (
+        "#!/usr/bin/env bash\n# shellcheck disable=SC2154\n# Update the hosts:\n"
+        "#   1. build;\n#\n# Usage: scripts/s.sh [HOST...]\nset -e\n# not this\n"
+    )
+    assert header(script(tmp_path, "s.sh", text)) == (
+        "Update the hosts:\n  1. build;\n\nUsage: scripts/s.sh [HOST...]"
+    )
+
+
+def test_header_python_docstring(tmp_path: Path) -> None:
+    text = '#!/usr/bin/env python3\n"""Report the disks.\n\n    -v  more\n"""\nimport os\n'
+    assert header(script(tmp_path, "r.py", text)) == "Report the disks.\n\n-v  more"
+
+
+def test_help_writes_script_files_as_commands(tmp_path: Path) -> None:
+    script(tmp_path, "deploy.sh", "#!/bin/sh\n# Usage: scripts/deploy.sh HOST; then ./check.sh.\n")
+    script(tmp_path, "check.sh")
+    scripts = load({"infra": str(tmp_path)})
+    hit, _ = scripts.find(["deploy"])
+    assert scripts.help(hit) == "Usage: labctl run deploy HOST; then labctl run check."
+
+
 # --- finding one
 
 
@@ -208,9 +231,9 @@ def test_run_passes_args_and_exit_status(tmp_path: Path, monkeypatch: pytest.Mon
     out = tmp_path / "out"
     script(tmp_path / "s", "echo_args.sh", f'#!/bin/sh\necho "$@" > {out}\nexit 3\n')
     (tmp_path / "labctl.toml").write_text(f'[scripts]\ninfra = "{tmp_path / "s"}"\n')
-    code, _ = run(tmp_path, monkeypatch, "echo_a", "--help", "-x", "two words")
+    code, _ = run(tmp_path, monkeypatch, "echo_a", "-x", "--help", "two words")
     assert code == 3
-    assert out.read_text() == "--help -x two words\n"
+    assert out.read_text() == "-x --help two words\n"
 
 
 def test_run_lists_without_a_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -219,6 +242,38 @@ def test_run_lists_without_a_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     code, output = run(tmp_path, monkeypatch)
     assert code == 0
     assert "update_caddy" in output and "Roll the Caddyfile out." in output
+
+
+def test_run_lists_as_commands_in_help(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script(tmp_path / "a", "one.sh", "#!/bin/sh\n# The first.\n")
+    script(tmp_path / "b", "two.sh")
+    (tmp_path / "labctl.toml").write_text(
+        f'[scripts]\ninfra = "{tmp_path / "a"}"\nother = "{tmp_path / "b"}"\n'
+        f'gone = "{tmp_path / "nope"}"\n'
+    )
+    code, output = run(tmp_path, monkeypatch)
+    assert code == 0
+    assert "Commands:" in output and "infra one" in output and "The first." in output
+    assert "other two" in output and "(missing)" in output
+
+
+def test_run_name_help_is_the_header(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = tmp_path / "out"
+    script(
+        tmp_path / "s",
+        "deploy.sh",
+        f'#!/bin/sh\n# Deploy a host.\n#   scripts/deploy.sh HOST   one host\necho "$@" > {out}\n',
+    )
+    (tmp_path / "labctl.toml").write_text(f'[scripts]\ninfra = "{tmp_path / "s"}"\n')
+    code, output = run(tmp_path, monkeypatch, "dep", "--help")
+    assert code == 0 and not out.exists()
+    assert "Usage: labctl run deploy [ARGS]..." in output
+    assert "  labctl run deploy HOST   one host" in output
+    # After an argument, or after `--`, --help is the script's.
+    assert run(tmp_path, monkeypatch, "deploy", "x", "--help")[0] == 0
+    assert out.read_text() == "x --help\n"
+    assert run(tmp_path, monkeypatch, "deploy", "--", "--help")[0] == 0
+    assert out.read_text() == "--help\n"
 
 
 def test_run_without_folders_says_how(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

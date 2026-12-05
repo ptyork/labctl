@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import re
+import textwrap
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,6 +86,19 @@ class Scripts:
             raise ScriptError(self._ambiguous(words[0], found))
         raise ScriptError(f"No script '{words[0]}' (labctl run lists them)")
 
+    def help(self, script: Script) -> str:
+        """SCRIPT's header comment, where a script's file name (`scripts/update_caddy.sh`) is
+        written as its command (`labctl run update_caddy`)."""
+        text = header(script.path)
+        for other in sorted(self.scripts, key=lambda s: -len(s.path.name)):
+            name = re.escape(other.path.name)
+            text = re.sub(
+                rf"(?<![\w./~-])[\w./~-]*(?<![\w.~-]){name}(?![\w-]|\.\w)",
+                f"labctl run {other.command(self.qualified)}",
+                text,
+            )
+        return text
+
     def _ambiguous(self, query: str, found: Sequence[Script]) -> str:
         names = ", ".join(sorted(s.command(self.qualified) for s in found))
         return f"'{query}' could be any of: {names}"
@@ -124,18 +138,48 @@ def scan(folder: str, path: Path) -> list[Script]:
     ]
 
 
-def describe(path: Path) -> str:
-    """The first sentence of the comment (or Python docstring) at the top of PATH; "" if none."""
+def _head(path: Path) -> list[str]:
+    """PATH's first lines, without its #! line; [] for a binary or a file that cannot be read."""
     try:
         with path.open("rb") as handle:
             head = handle.read(_HEAD_BYTES)
     except OSError:
-        return ""
+        return []
     if b"\0" in head:  # a binary
-        return ""
+        return []
     lines = head.decode("utf-8", errors="replace").splitlines()
     if lines and lines[0].startswith("#!"):
         lines = lines[1:]
+    return lines
+
+
+def header(path: Path) -> str:
+    """The whole comment (or Python docstring) at the top of PATH, without the comment markers,
+    its layout kept: the script's help (`labctl run NAME --help`). "" if none."""
+    lines = _head(path)
+    found: list[str] = []
+    start = 0
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    for index in range(start, len(lines)):
+        comment = _COMMENT.match(lines[index])
+        if comment is None:
+            if not found:
+                found = _docstring(lines[index:], whole=True)
+            break
+        text = comment.group("text")
+        text = text[1:] if text.startswith(" ") else text
+        if not found and _DIRECTIVES.match(text.strip()):
+            continue
+        found.append(text.rstrip())
+    while found and not found[-1]:
+        found.pop()
+    return "\n".join(found)
+
+
+def describe(path: Path) -> str:
+    """The first sentence of the comment (or Python docstring) at the top of PATH; "" if none."""
+    lines = _head(path)
     paragraph: list[str] = []
     for index, line in enumerate(lines):
         if not line.strip():
@@ -160,8 +204,9 @@ def describe(path: Path) -> str:
     return _first_sentence(" ".join(paragraph))
 
 
-def _docstring(lines: Sequence[str]) -> list[str]:
-    """The first paragraph of a Python docstring starting LINES, if one does."""
+def _docstring(lines: Sequence[str], whole: bool = False) -> list[str]:
+    """The first paragraph of a Python docstring starting LINES, if one does; with WHOLE, all
+    of it (its indentation kept, less what every line shares)."""
     first = lines[0].strip() if lines else ""
     quote = next((q for q in ('"""', "'''") if first.lstrip("rRuU").startswith(q)), None)
     if quote is None:
@@ -170,13 +215,20 @@ def _docstring(lines: Sequence[str]) -> list[str]:
     rest = first.lstrip("rRuU")[3:]
     for line in [rest, *lines[1:]]:
         text, closed = line.split(quote, 1)[0], quote in line
-        if not text.strip():
+        if whole:
+            found.append(text.rstrip())
+        elif not text.strip():
             if found or closed:
                 break
         else:
             found.append(text.strip())
         if closed:
             break
+    if whole and found:
+        first, others = found[0].strip(), textwrap.dedent("\n".join(found[1:])).splitlines()
+        found = ([first] if first else []) + others
+        while found and not found[0]:
+            found.pop(0)
     return found
 
 
