@@ -134,6 +134,19 @@ def test_secrets_tables_and_entries(tmp_path: Path) -> None:
     assert (loaded.get("frodo", "TOKEN"), loaded.get("bilbo", "TOKEN")) == ("f", "g")
 
 
+def test_secrets_round_trip_multiline_and_dotted_nodes(tmp_path: Path) -> None:
+    path = tmp_path / "secrets.toml"
+    pem = '-----BEGIN KEY-----\nline1\t"quoted"\\end\r\n-----END KEY-----\n'
+    secrets = Secrets()
+    secrets.table(None)["TLS_KEY"] = pem
+    secrets.table("web.prod")["API_TOKEN"] = "tok-123"
+    secrets.save(path)
+    assert (path.stat().st_mode & 0o777) == 0o600
+    loaded = Secrets.load(path)
+    assert loaded.get("web.prod", "TLS_KEY") == pem
+    assert loaded.get("web.prod", "API_TOKEN") == "tok-123"
+
+
 def test_preview_env_merges_shared_then_node_and_expands(tmp_path: Path) -> None:
     (tmp_path / "_shared").mkdir()
     (tmp_path / "_shared" / "common.env").write_text("TZ=UTC\nAPPDATA_DIR=/srv\n")

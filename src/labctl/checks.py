@@ -16,6 +16,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import posixpath
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -29,9 +31,11 @@ from labctl.envfile import PLACEHOLDER_PREFIX
 from labctl.layout import archive_path
 from labctl.moves import DATA, VOLUME, Move, move_paths, where_now
 from labctl.planner import Add, Migrate, Operation, Remove, Restore, Update
-from labctl.remote import Remote, RemoteError, node_remote
+from labctl.remote import Remote, RemoteError, execute, node_remote
 from labctl.state import NodeState, data_spec, is_volume, key_label, volume_key, volume_name
 from labctl.text import human_size
+
+logger = logging.getLogger(__name__)
 
 # Arguments are "<mode>:<path>". Mode S: also measure size and newest mtime. Mode -: kind only.
 _PROBE = """\
@@ -45,13 +49,16 @@ for arg in "$@"; do
     while [ ! -e "$d" ] && [ "$d" != / ]; do d=$(dirname "$d"); done
     if [ -x "$d" ]; then kind=missing; else kind=unreadable; fi
   elif [ -d "$p" ]; then
-    if [ -z "$(ls -A "$p" 2>/dev/null)" ]; then kind=empty; else kind=dir; fi
+    if [ ! -r "$p" ] || [ ! -x "$p" ]; then kind=unreadable
+    elif [ -z "$(ls -A "$p" 2>/dev/null)" ]; then kind=empty
+    else kind=dir
+    fi
   elif [ -f "$p" ]; then kind=file
   else kind=other
   fi
   size=; newest=; dev=
   if [ "$mode" = S ] && { [ "$kind" = dir ] || [ "$kind" = file ]; }; then
-    size=$(du -sb "$p" 2>/dev/null | cut -f1)
+    out=$(du -sb "$p" 2>/dev/null) && size=$(printf '%s' "$out" | cut -f1)
     newest=$(find "$p" -printf '%T@\\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1)
   fi
   if [ "$mode" = S ]; then
@@ -425,6 +432,15 @@ def _move_findings(
             found.append(
                 Finding(Level.BLOCK, move.node, label, f"{target} already exists as {dst.kind}")
             )
+        elif dst.kind == "unreadable":
+            found.append(
+                Finding(
+                    Level.WARN,
+                    move.node,
+                    label,
+                    f"{target} cannot be inspected (permission denied)",
+                )
+            )
         elif dst.has_data and move.kind == DATA:
             # Archived inside the (post-move) APPDATA_DIR the rename runs in.
             archived = archive_path(move.target.removesuffix("/" + move.new), move.new)
@@ -451,10 +467,67 @@ def _move_findings(
 
 
 def probe(remote: Remote, paths: Sequence[tuple[str, str]]) -> dict[str, PathInfo]:
-    """paths: (path, mode) pairs; see _PROBE."""
+    """paths: (path, mode) pairs; see _PROBE.
+
+    Runs as the ssh user first (fast, no container). Any mode-``S`` path that is unreadable (e.g.
+    a ``0700`` root/container-owned directory) or whose size could not be measured (e.g. a ``0700``
+    subdirectory) is re-probed once in the read-only helper container as root.
+    """
     if not paths:
         return {}
-    return parse_probe(remote.run_script(_PROBE, *(f"{mode}:{path}" for path, mode in paths)))
+    results = parse_probe(remote.run_script(_PROBE, *(f"{mode}:{path}" for path, mode in paths)))
+    need_root = [
+        (path, mode)
+        for path, mode in paths
+        if mode == "S"
+        and path in results
+        and (
+            results[path].kind == "unreadable"
+            or (results[path].has_data and results[path].size is None)
+        )
+    ]
+    if need_root:
+        results.update(_probe_as_root(remote, need_root))
+    return results
+
+
+def _probe_as_root(remote: Remote, paths: Sequence[tuple[str, str]]) -> dict[str, PathInfo]:
+    """Re-probe unreadable mode-``S`` paths in a single read-only helper container."""
+    root = posixpath.commonpath([posixpath.dirname(path) for path, _ in paths])
+    try:
+        existing = execute(
+            [
+                "sh",
+                "-c",
+                'd=$1; while [ ! -d "$d" ] && [ "$d" != / ]; do d=$(dirname "$d"); done; '
+                'printf %s "$d"',
+                "sh",
+                root,
+            ],
+            "/",
+            remote,
+        )
+        if existing.code == 0 and existing.stdout.strip():
+            root = existing.stdout.strip()
+        mapping: dict[str, str] = {}
+        args: list[str] = []
+        for path, mode in paths:
+            rel = posixpath.relpath(path, root)
+            inside = "/x" if rel == "." else f"/x/{rel}"
+            mapping[inside] = path
+            args.append(f"{mode}:{inside}")
+        res = execute(docker.helper(root, _PROBE, *args, read_only=True), "/", remote)
+    except RemoteError as exc:
+        logger.debug("%s: root probe fallback failed: %s", remote.host, exc)
+        return {}
+    if res.code != 0:
+        logger.debug("%s: root probe fallback exited %d: %s", remote.host, res.code, res.stderr)
+        return {}
+    return {
+        mapping[inside]: info
+        for inside, info in parse_probe(res.stdout).items()
+        if inside in mapping
+    }
 
 
 def probe_volumes(remote: Remote, keys: Sequence[str]) -> dict[str, PathInfo]:
@@ -619,6 +692,15 @@ def _findings_for(
                     found.append(
                         Finding(
                             Level.BLOCK, target, service, f"{path} exists on the target as {p.kind}"
+                        )
+                    )
+                elif p.kind == "unreadable":
+                    found.append(
+                        Finding(
+                            Level.WARN,
+                            target,
+                            service,
+                            f"{path} on the target cannot be inspected (permission denied)",
                         )
                     )
                 elif p.has_data:

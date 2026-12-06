@@ -41,7 +41,10 @@ def prompt_value(node: str, name: str, secret: bool, suggestion: str) -> str | N
     if answer is None:
         console.print(f"[yellow]![/] {node}: {name} skipped")
         return None
-    console.print(f"[green]✓[/] {node}: {name} = {escape(answer)}, saved to {where}")
+    if secret:
+        console.print(f"[green]✓[/] {node}: {name} saved to {where}")
+    else:
+        console.print(f"[green]✓[/] {node}: {name} = {escape(answer)}, saved to {where}")
     return answer
 
 

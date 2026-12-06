@@ -125,6 +125,10 @@ def test_a_copy_that_differs_is_removed_and_fails(monkeypatch: pytest.MonkeyPatc
     assert fake.calls[-1] == "helper /optane appdata" and fake.node.moved_away == []
 
 
+def test_move_script_refuses_existing_target() -> None:
+    assert 'if [ -e "$2" ] || [ -L "$2" ]' in node_module._MOVE
+
+
 # ── The apply lock ────────────────────────────────────────────────────────────
 
 

@@ -359,3 +359,68 @@ def test_a_migrate_that_does_not_fit_blocks(
         "cirdan",
         "not enough free space on /srv: the copies need 2.0 GB, 1.0 GB is free",
     ) in messages(findings)
+
+
+def test_probe_uses_root_helper_only_for_unreadable_or_unmeasured_size_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from labctl.remote import Result
+
+    # 1. Fast path: readable dirs and mode-"-" unreadable paths never invoke docker helper.
+    helper_calls: list[list[str]] = []
+    remote = Remote("cirdan")
+    monkeypatch.setattr(
+        Remote,
+        "run_script",
+        lambda self, script, *args: (
+            "/srv/appdata/plex\tdir\t1024\t1772409600\t7\n/var/lib/docker/v\tunreadable\t\t\t\n"
+        ),
+    )
+    monkeypatch.setattr(
+        checks, "execute", lambda argv, cwd, r: helper_calls.append(list(argv)) or Result("", "", 0)
+    )
+    out = checks.probe(remote, [("/srv/appdata/plex", "S"), ("/var/lib/docker/v", "-")])
+    assert out["/srv/appdata/plex"].size == 1024
+    assert out["/var/lib/docker/v"].kind == "unreadable"
+    assert helper_calls == []
+
+    # 2. Fallback: 0700 dir (unreadable) and 0755 dir with 0700 subdir (size=None) re-probed.
+    monkeypatch.setattr(
+        Remote,
+        "run_script",
+        lambda self, script, *args: (
+            "/srv/appdata/pg\tunreadable\t\t\t7\n/srv/appdata/app\tdir\t\t1772409600\t7\n"
+        ),
+    )
+
+    def fake_execute(argv: Sequence[str], cwd: str, r: Remote) -> Result:
+        helper_calls.append(list(argv))
+        if argv[0] == "sh":
+            return Result("/srv/appdata", "", 0)
+        return Result(
+            "/x/pg\tdir\t4096\t1772409600\t7\n/x/app\tdir\t8192\t1772409600\t7\n",
+            "",
+            0,
+        )
+
+    monkeypatch.setattr(checks, "execute", fake_execute)
+    out = checks.probe(remote, [("/srv/appdata/pg", "S"), ("/srv/appdata/app", "S")])
+    assert out["/srv/appdata/pg"] == PathInfo("dir", 4096, WHEN, device="7")
+    assert out["/srv/appdata/app"] == PathInfo("dir", 8192, WHEN, device="7")
+    docker_cmd = helper_calls[-1]
+    assert "/srv/appdata:/x:ro" in docker_cmd
+    assert docker_cmd[-2:] == ["S:/x/pg", "S:/x/app"]
+
+
+def test_probe_script_marks_unreadable_dir_instead_of_empty(tmp_path: Path) -> None:
+    locked = tmp_path / "pgdata"
+    locked.mkdir()
+    (locked / "PG_VERSION").write_text("16\n")
+    locked.chmod(0o000)
+    try:
+        local = Remote("local", local=True)
+        raw = local.run_script(checks._PROBE, f"S:{locked}")
+        parsed = parse_probe(raw)
+        assert parsed[str(locked)].kind == "unreadable"
+    finally:
+        locked.chmod(0o700)

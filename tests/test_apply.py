@@ -909,3 +909,168 @@ def test_a_migrate_and_a_move_on_one_node_say_how_to_split_them() -> None:
         "labctl does one per apply. Keep plex where it is in the lab config, apply the move, then "
         "migrate in a second apply"
     )
+
+
+def test_keyboard_interrupt_rolls_back_and_marks_rolled_back(tmp_path: Path) -> None:
+    class InterruptedNode(FakeNode):
+        def compose(self, home: str, stack: Stack, *args: str, watch: Any = None) -> None:
+            text = f"compose {home} {stack.name} {' '.join(args)}"
+            self.calls.append(text)
+            if "homelab-cirdan up" in text and not self.rolling_back:
+                self.rolling_back = True
+                raise KeyboardInterrupt()
+
+    node = InterruptedNode()
+    executor = Executor(lambda line: None, wait=5, when=datetime(2026, 10, 31, 9, 0))
+    with pytest.raises(KeyboardInterrupt):
+        executor.run({"cirdan": node}, [work(tmp_path)], Plan())  # type: ignore[dict-item]
+    assert executor.rolled_back is True
+    assert f"swap-out {HOME} docker-compose.yml" in node.calls
+    assert f"compose {HOME} docker up -d" in node.calls
+
+
+def test_interrupt_during_rollback_raises_rollback_failed(tmp_path: Path) -> None:
+    class InterruptedUndoNode(FakeNode):
+        def compose(self, home: str, stack: Stack, *args: str, watch: Any = None) -> None:
+            text = f"compose {home} {stack.name} {' '.join(args)}"
+            if self.rolling_back:
+                raise KeyboardInterrupt()
+            self._call(text)
+
+    node = InterruptedUndoNode(fail="homelab-cirdan up")
+    executor = Executor(lambda line: None, wait=5, when=datetime(2026, 10, 31, 9, 0))
+    with pytest.raises(RollbackFailed, match="rollback was interrupted; the locks stay in place"):
+        executor.run({"cirdan": node}, [work(tmp_path)], Plan())  # type: ignore[dict-item]
+    assert executor.rolled_back is False
+
+
+def test_originals_are_not_deleted_when_commit_or_record_fails(tmp_path: Path) -> None:
+    deleted: list[str] = []
+
+    class Moving(FakeNode):
+        def delete_moved_away(self) -> list[str]:
+            deleted.append("now")
+            return []
+
+    def bad_commit() -> str:
+        raise ApplyError("git commit failed")
+
+    executor = Executor(
+        lambda line: None, wait=5, when=datetime(2026, 10, 31, 9, 0), commit_with=bad_commit
+    )
+    with pytest.raises(ApplyError, match="git commit failed"):
+        executor.run({"cirdan": Moving()}, [work(tmp_path)], Plan())  # type: ignore[dict-item]
+    assert deleted == [] and executor.rolled_back is True
+
+    executor2 = Executor(lambda line: None, wait=5, when=datetime(2026, 10, 31, 9, 0))
+    with pytest.raises(ApplyError, match="pointer"):
+        executor2.run({"cirdan": Moving(fail="pointer")}, [work(tmp_path)], Plan())  # type: ignore[dict-item]
+    assert deleted == [] and executor2.rolled_back is True
+
+
+def test_data_move_clears_stale_target_only_with_replace_stale(tmp_path: Path) -> None:
+    move = Move("cirdan", DATA, "plexms", "plex", f"{APPDATA}/plexms", f"{APPDATA}/plex", ("plex",))
+    moves = ((move, f"{APPDATA}/plexms", f"{APPDATA}/plex"),)
+
+    node = FakeNode()
+    node.states = {"plex": "data"}
+    with pytest.raises(ApplyError, match="already has data"):
+        Executor(
+            lambda line: None, wait=5, replace_stale=False, when=datetime(2026, 10, 31, 9, 0)
+        ).run({"cirdan": node}, [work(tmp_path, moves)], Plan())  # type: ignore[dict-item]
+    assert f"move {APPDATA}/plexms {APPDATA}/plex" not in node.calls
+
+    node = FakeNode()
+    node.states = {"plex": "data"}
+    Executor(lambda line: None, wait=5, replace_stale=True, when=datetime(2026, 10, 31, 9, 0)).run(
+        {"cirdan": node},
+        [work(tmp_path, moves)],
+        Plan(),  # type: ignore[dict-item]
+    )
+    archive = f"{APPDATA}/.labctl/archive/plex-20261031-090000"
+    assert node.calls.index(f"move {APPDATA}/plex {archive}") < node.calls.index(
+        f"move {APPDATA}/plexms {APPDATA}/plex"
+    )
+
+
+def test_unarchive_volume_keeps_archive_when_checksum_differs(tmp_path: Path) -> None:
+    node = FakeNode(fail="pointer")
+    node.volumes = {"docker_db": True}
+    # Archive copy succeeds (both match initially), then rollback restore mismatches.
+    archive_path = f"{APPDATA}/.labctl/archive/volume-docker_db-20261031-090000"
+    calls = {"n": 0}
+
+    def sums(spec: str) -> str:
+        calls["n"] += 1
+        # Calls 1-2: archive verify (match). Calls 3-4: unarchive verify (mismatch).
+        if calls["n"] >= 4 and spec == "docker_db":
+            return "corrupted  ./x\n"
+        return "abc  ./x\n"
+
+    node.sums = sums  # type: ignore[method-assign]
+    job = work(tmp_path, archive=("volume:docker_db",))
+    with pytest.raises(RollbackFailed, match="differs from archive"):
+        run(node, job)
+    after_restore = node.calls[node.calls.index(f"copy {archive_path} docker_db") + 1 :]
+    assert not any(call.startswith(f"helper {APPDATA}") for call in after_restore)
+
+
+def test_wait_up_accepts_clean_one_shot_exit_and_rejects_failures(tmp_path: Path) -> None:
+    class PsNode(FakeNode):
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            super().__init__()
+            self._rows = rows
+
+        def run(self, *args: str, cwd: str = "/") -> str:
+            if "ps" in args:
+                return "\n".join(json.dumps(r) for r in self._rows)
+            return super().run(*args, cwd=cwd)
+
+    configs = {
+        NEW.name: {
+            "services": {
+                "init": {"restart": "no"},
+                "plex": {
+                    "restart": "unless-stopped",
+                    "depends_on": {"init": {"condition": "service_completed_successfully"}},
+                },
+            }
+        }
+    }
+    base = work(tmp_path, services=("init", "plex"))
+    job = replace(base, desired=replace(base.desired, configs=configs))
+
+    # 1. One-shot init exits 0 while main service runs -> succeeds.
+    said: list[str] = []
+    ok = PsNode(
+        [
+            {"Service": "init", "State": "exited", "ExitCode": 0, "Health": ""},
+            {"Service": "plex", "State": "running", "ExitCode": 0, "Health": "healthy"},
+        ]
+    )
+    Executor(said.append, wait=5, when=datetime(2026, 10, 31, 9, 0)).run(
+        {"cirdan": ok},
+        [job],
+        Plan(),  # type: ignore[dict-item]
+    )
+    assert any("1/2 running, 1 completed" in line for line in said)
+
+    # 2. One-shot init exits non-zero -> fails and rolls back.
+    bad_init = PsNode(
+        [
+            {"Service": "init", "State": "exited", "ExitCode": 1, "Health": ""},
+            {"Service": "plex", "State": "running", "ExitCode": 0, "Health": ""},
+        ]
+    )
+    with pytest.raises(ApplyError, match=r"init \(exited \(1\)\)"):
+        run(bad_init, job)
+
+    # 3. Long-running service (restart: unless-stopped) exiting 0 still fails.
+    bad_plex = PsNode(
+        [
+            {"Service": "init", "State": "exited", "ExitCode": 0, "Health": ""},
+            {"Service": "plex", "State": "exited", "ExitCode": 0, "Health": ""},
+        ]
+    )
+    with pytest.raises(ApplyError, match=r"plex \(exited\)"):
+        run(bad_plex, job)

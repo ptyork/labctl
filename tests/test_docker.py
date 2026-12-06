@@ -46,3 +46,13 @@ def test_a_stack_is_named_by_its_project_and_files() -> None:
         "--filter",
         "label=com.docker.compose.project=homelab-frodo",
     ]
+
+
+def test_copy_uses_pipefail() -> None:
+    cmd = docker.copy("/srv/a", "/srv/b")
+    assert cmd[cmd.index(docker.HELPER) + 1 : cmd.index(docker.HELPER) + 5] == [
+        "bash",
+        "-o",
+        "pipefail",
+        "-c",
+    ]

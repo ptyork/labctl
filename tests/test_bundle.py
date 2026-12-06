@@ -139,3 +139,73 @@ def test_appdata_dir_is_independent_of_deploy_dir_or_inside_it() -> None:
         check_dirs("bilbo", "/home/paul/docker", "/home/paul/docker")
     with pytest.raises(ComposeError, match="is inside APPDATA_DIR"):
         check_dirs("x", "/home/paul/docker", "/home/paul")
+
+
+def test_is_compose_file_distinguishes_compose_and_broken_yaml_from_config_yaml(
+    tmp_path: Path,
+) -> None:
+    from labctl.bundle import _is_compose_file
+
+    write(
+        tmp_path,
+        {
+            "docker-compose.yml": "theme: dark\n",  # standard compose filename
+            "media.yml": "name: media\nservices:\n  plex: {image: plex}\n",
+            "broken.yml": "services: [\n",  # invalid YAML syntax
+            "settings.yml": "theme: dark\n",  # valid non-compose YAML
+            "empty.yml": "# comment only\n",
+        },
+    )
+    loc = Location(str(tmp_path))
+    assert _is_compose_file(loc, "docker-compose.yml") is True
+    assert _is_compose_file(loc, "media.yml") is True
+    assert _is_compose_file(loc, "broken.yml") is True
+    assert _is_compose_file(loc, "settings.yml") is False
+    assert _is_compose_file(loc, "empty.yml") is False
+
+
+@needs_docker
+def test_broken_compose_file_fails_resolution_instead_of_dropping_services(
+    repo: Settings, tmp_path: Path
+) -> None:
+    with pytest.raises(ComposeError, match="compose file\\(s\\) failed to resolve"):
+        resolve(repo, tmp_path, {"docker-compose.yml": "services:\n  plex:\n    bad_key: 1\n"})
+    with pytest.raises(ComposeError, match="compose file\\(s\\) failed to resolve"):
+        resolve(repo, tmp_path / "s2", {"broken.yml": "services: [\n"})
+
+
+@needs_docker
+def test_compose_file_with_env_file_dotenv_resolves(repo: Settings, tmp_path: Path) -> None:
+    desired = resolve(
+        repo,
+        tmp_path,
+        {
+            "docker-compose.yml": (
+                "name: app\nservices:\n  web:\n    image: nginx\n    env_file: [.env]\n"
+            ),
+        },
+    )
+    assert "web" in desired.state.services
+    assert desired.service_config("web")["environment"]["APPDATA_DIR"] == "/srv/appdata"
+
+
+@needs_docker
+def test_compose_override_file_merges_after_base(repo: Settings, tmp_path: Path) -> None:
+    desired = resolve(
+        repo,
+        tmp_path,
+        {
+            "compose.yaml": (
+                "services:\n  web:\n    image: nginx\n    environment:\n      MODE: base\n"
+            ),
+            "compose.override.yaml": (
+                "services:\n  web:\n    environment:\n"
+                "      MODE: override\n      EXTRA: '${APPDATA_DIR}'\n"
+            ),
+        },
+    )
+    assert dict(desired.state.stacks) == {
+        "docker": Stack("docker", ("compose.yaml", "compose.override.yaml")),
+    }
+    env = desired.service_config("web")["environment"]
+    assert env["MODE"] == "override" and env["EXTRA"] == "/srv/appdata"

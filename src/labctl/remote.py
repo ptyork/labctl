@@ -162,7 +162,9 @@ class Remote:
 
     def upload(self, local: Path, dest: str) -> None:
         """Copy a local folder's contents into ``dest`` on the node (made if needed), modes kept."""
-        command = f"mkdir -p {shlex.quote(dest)} && tar -C {shlex.quote(dest)} -xpf -"
+        command = (
+            f"mkdir -p {shlex.quote(dest)} && tar -C {shlex.quote(dest)} --no-same-owner -xpf -"
+        )
         self._pipe(
             ["tar", "-C", str(local), "-cf", "-", "."], self.argv(command), f"upload to {dest}"
         )

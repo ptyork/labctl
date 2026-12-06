@@ -55,3 +55,10 @@ def test_the_local_node_runs_without_ssh(tmp_path: Path, monkeypatch: pytest.Mon
     assert (tmp_path / "node" / "home" / "apps" / "a.yml").is_file()
     local.download(str(tmp_path / "node" / "home"), ["apps"], tmp_path / "back")
     assert (tmp_path / "back" / "apps" / "a.yml").read_text() == "services: {}\n"
+
+
+def test_upload_passes_no_same_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[list[str]] = []
+    monkeypatch.setattr(Remote, "_pipe", lambda self, src, sink, what: seen.append(sink))
+    Remote("cirdan").upload(tmp_path, "/srv/docker")
+    assert "--no-same-owner" in seen[0][-1]

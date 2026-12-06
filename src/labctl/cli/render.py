@@ -648,8 +648,12 @@ def _migrate_details(
 
 
 def _secrets(collected: Collected) -> frozenset[str]:
-    """Every secret value the plan may come across: masked wherever it would be shown."""
-    return frozenset().union(*(desired.env.secret_values for desired in collected.desired.values()))
+    """Every secret value the plan may come across (desired and currently deployed): masked
+    wherever it would be shown."""
+    return frozenset().union(
+        *(view.desired.env.secret_values for view in collected.nodes.values()),
+        *(view.recorded_secrets for view in collected.nodes.values()),
+    )
 
 
 def _remove_note(op: Remove, collected: Collected) -> str:

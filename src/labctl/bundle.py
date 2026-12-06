@@ -56,6 +56,24 @@ SUGGESTIONS = {"DEPLOY_DIR": "APPDATA_DIR"}
 # Why a top-level yml that resolves is not a stack.
 NO_SERVICES = "defines no services"
 
+# Top-level yml files treated as compose files (so resolution errors fail instead of silently
+# dropping their services): standard compose filenames, invalid YAML, or files with compose keys.
+_COMPOSE_FILENAMES = frozenset(
+    {
+        "compose.yml",
+        "compose.yaml",
+        "compose.override.yml",
+        "compose.override.yaml",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "docker-compose.override.yml",
+        "docker-compose.override.yaml",
+    }
+)
+_COMPOSE_KEYS = frozenset(
+    {"name", "version", "include", "services", "networks", "volumes", "configs", "secrets"}
+)
+
 # Host environment passed to a local docker CLI. Everything else is dropped so the controller's
 # shell (TZ, PUID, ...) cannot leak into interpolation: compose prefers the shell over .env.
 _PASS_ENV = (
@@ -216,16 +234,26 @@ def resolve_desired(
     node_files = _build_bundle(source, nodes_dir / node, staging)
     cli = settings.docker_cli
 
+    # Compose checks that any `env_file: .env` exists even during `--variables`; an empty file
+    # satisfies it until the compiled `.env` replaces it below.
+    (staging / ".env").touch()
     not_stacks: dict[str, str] = {}
+    broken: dict[str, str] = {}
     staged = Location(str(staging), docker_cli=cli)
-    candidates = stack_candidates(staged, node_files)
+    groups = _group_overrides(stack_candidates(staged, node_files))
+    kept: list[str] = []
     referenced: set[str] = set()
-    for name in list(candidates):
+    for group in groups:
         try:
-            referenced.update(compose_variables(staged, name))
+            referenced.update(compose_variables(staged, *group))
         except ComposeError as exc:
-            not_stacks[name] = str(exc)
-            candidates.remove(name)
+            label = " + ".join(group)
+            if any(_is_compose_file(staged, name) for name in group):
+                broken[label] = str(exc)
+            else:
+                not_stacks[label] = str(exc)
+            continue
+        kept.extend(group)
 
     shared, node_vars = read_sources(nodes_dir, node)
     env = compile_env(
@@ -263,14 +291,23 @@ def resolve_desired(
     env_file.chmod(0o600)
 
     location = Location(str(bundle), docker_cli=cli)
-    stacks, failed = find_stacks(location, candidates)
-    not_stacks |= failed
-    if env.placeholders and not_stacks and not baseline:  # a baseline has no secrets: expected
-        details = "\n".join(f"{name}: {error}" for name, error in not_stacks.items())
+    stacks, failed = find_stacks(location, kept)
+    for name, error in failed.items():
+        files = name.split(" + ")
+        if error != NO_SERVICES and any(_is_compose_file(location, file) for file in files):
+            broken[name] = error
+        else:
+            not_stacks[name] = error
+    if env.placeholders and (broken or not_stacks) and not baseline:  # a baseline has no secrets
+        all_failed = {**not_stacks, **broken}
+        details = "\n".join(f"{name}: {error}" for name, error in sorted(all_failed.items()))
         raise ComposeError(
             f"{node}: no value for {', '.join(env.placeholders)} (run plan in a terminal to be "
             f"prompted, or add them to node.env); compose cannot resolve without them:\n{details}"
         )
+    if broken and not baseline:
+        details = "\n".join(f"{name}: {error}" for name, error in sorted(broken.items()))
+        raise ComposeError(f"{node}: compose file(s) failed to resolve:\n{details}")
     resolved = resolve_stacks(location, stacks, home)
     state = reduce_stacks(node, resolved, env.values["APPDATA_DIR"])
     configs = {stack.name: config for stack, config in resolved}
@@ -298,21 +335,67 @@ def discover_stacks(location: Location) -> tuple[list[Stack], dict[str, str]]:
 def find_stacks(
     location: Location, candidates: Iterable[str]
 ) -> tuple[list[Stack], dict[str, str]]:
-    """Group the candidates that resolve (and define services) by project name."""
+    """Group the candidates that resolve (and define services) by project name.
+
+    Override files (``<stem>.override.y[a]ml``) are resolved together with their matching base
+    file (``<stem>.y[a]ml``), with the base file first.
+    """
     not_stacks: dict[str, str] = {}
     files_by_name: dict[str, list[str]] = {}
-    for name in candidates:
+    for group in _group_overrides(candidates):
+        f_args = [arg for file in group for arg in ("-f", file)]
+        label = " + ".join(group)
         try:
-            config = json.loads(location.compose("-f", name, "config", "--format", "json"))
+            config = json.loads(location.compose(*f_args, "config", "--format", "json"))
         except ComposeError as exc:
-            not_stacks[name] = str(exc)
+            not_stacks[label] = str(exc)
             continue
         if not config.get("services"):
-            not_stacks[name] = NO_SERVICES
+            not_stacks[label] = NO_SERVICES
             continue
-        files_by_name.setdefault(str(config["name"]), []).append(name)
+        files_by_name.setdefault(str(config["name"]), []).extend(group)
     stacks = [Stack(name, tuple(files)) for name, files in sorted(files_by_name.items())]
     return stacks, not_stacks
+
+
+def _group_overrides(candidates: Iterable[str]) -> list[tuple[str, ...]]:
+    """Pair ``<stem>.override.y[a]ml`` with its matching ``<stem>.y[a]ml`` base file so compose
+    resolves them together in base-then-override order."""
+    names = list(candidates)
+    by_stem: dict[str, str] = {}
+    for name in names:
+        stem = _base_stem(name)
+        if stem is not None and stem not in by_stem:
+            by_stem[stem] = name
+    overrides_for: dict[str, list[str]] = {}
+    paired: set[str] = set()
+    for name in names:
+        stem = _override_stem(name)
+        if stem is not None and stem in by_stem:
+            overrides_for.setdefault(by_stem[stem], []).append(name)
+            paired.add(name)
+    groups: list[tuple[str, ...]] = []
+    for name in names:
+        if name in paired:
+            continue
+        groups.append((name, *overrides_for.get(name, ())))
+    return groups
+
+
+def _base_stem(name: str) -> str | None:
+    if _override_stem(name) is not None:
+        return None
+    for ext in (".yml", ".yaml"):
+        if name.endswith(ext):
+            return name.removesuffix(ext)
+    return None
+
+
+def _override_stem(name: str) -> str | None:
+    for ext in (".override.yml", ".override.yaml"):
+        if name.endswith(ext):
+            return name.removesuffix(ext)
+    return None
 
 
 def resolve_stacks(
@@ -343,6 +426,26 @@ def stack_candidates(location: Location, names: Iterable[str]) -> list[str]:
                 texts[name] = text
     included = _included(texts)
     return [name for name in texts if name not in included]
+
+
+def _is_compose_file(location: Location, name: str) -> bool:
+    """Whether a top-level yml looks like a compose file (or is broken YAML).
+
+    A file with a standard compose name, invalid YAML syntax, or any compose top-level key is
+    treated as a compose file so errors in it fail validation and block apply instead of silently
+    dropping its services. Valid YAML with none of those (e.g. ``settings.yml``) is left in
+    ``not_stacks`` and copied as is.
+    """
+    if name in _COMPOSE_FILENAMES:
+        return True
+    text = location.read(name)
+    if text is None:
+        return False
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return True
+    return isinstance(data, dict) and bool(_COMPOSE_KEYS.intersection(data))
 
 
 def _included(texts: Mapping[str, str]) -> set[str]:
@@ -390,14 +493,15 @@ def manifest(root: Path) -> dict[str, str]:
     }
 
 
-def compose_variables(location: Location, file: str) -> list[str]:
-    """Variables a compose file needs a value for.
+def compose_variables(location: Location, *files: str) -> list[str]:
+    """Variables compose file(s) need a value for.
 
     A variable written with a non-empty default (``${X:-foo}``) is left out: compose supplies the
     value. An empty default (``${X:-}``) is indistinguishable from none in compose's output, so it
     is still treated as needed.
     """
-    output = location.compose("-f", file, "config", "--variables", "--format", "json")
+    f_args = [arg for file in files for arg in ("-f", file)]
+    output = location.compose(*f_args, "config", "--variables", "--format", "json")
     data = json.loads(output) if output.strip() else {}
     return sorted(name for name, info in data.items() if not info.get("DefaultValue"))
 

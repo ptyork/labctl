@@ -16,6 +16,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 from labctl.apply import ApplyError, NodeWork, node_work
+from labctl.bundle import NO_SERVICES
 from labctl.checks import Finding, Level, PathInfo, check_paths
 from labctl.collect import Collected
 from labctl.links import split_links
@@ -92,10 +93,22 @@ class Planned:
         return {work.node for work in self.works or ()}
 
     def same_as(self, other: Planned) -> bool:
-        """Whether apply would do the same: the plan, the files it is made from and replaces, and
+        """Whether apply would do the same: the plan, the files it is made from and replaces,
         what runs (a container or a port that got in the way since, a stack started or stopped by
-        hand)."""
-        return (self.plan, self.files, self.runtime) == (other.plan, other.files, other.runtime)
+        hand), whether anything blocks it, and the findings shown."""
+        return (
+            self.plan,
+            self.files,
+            self.runtime,
+            self.reasons,
+            _finding_keys(self.findings),
+        ) == (
+            other.plan,
+            other.files,
+            other.runtime,
+            other.reasons,
+            _finding_keys(other.findings),
+        )
 
 
 def make_planned(
@@ -233,12 +246,21 @@ def _assessed(planned: Planned, collected: Collected) -> Planned:
         for node, wanted in collected.desired.items()
         if wanted.env.placeholders
     }
-    # Two of a node's services publishing one port, and a service linked to a container the lab
-    # config runs on another node: `up` would fail on either.
+    # Two of a node's services publishing one port, a service linked to a container the lab config
+    # runs on another node, and a deployed stack file that no longer resolves: apply must block.
     named = [node for node in sorted(collected.nodes) if scope.in_scope(node)]
+    broken_stacks = (
+        f"{node}: {file} was a deployed stack and no longer resolves ({why.splitlines()[-1]})"
+        for node in named
+        if (recorded := collected.nodes[node].recorded) is not None
+        for deployed in ({path for stack in recorded.stacks.values() for path in stack.files},)
+        for file, why in sorted(collected.nodes[node].desired.not_stacks.items())
+        if file in deployed and why != NO_SERVICES
+    )
     lab_problems = (
         *(clash for node in named for clash in lab_clashes(collected.nodes[node].desired)),
         *split_links(collected.desired, named),
+        *broken_stacks,
     )
     shared = tuple(remote_sharing(collected.desired_states, collected.recorded))
     trash = tuple(f"{node}/{name}" for node, name, taken_over in gone(collected) if not taken_over)
@@ -289,6 +311,14 @@ def _assessed(planned: Planned, collected: Collected) -> Planned:
         reasons=tuple(reasons),
         confirm=tuple(confirm),
     )
+
+
+def _finding_keys(
+    findings: Sequence[Finding],
+) -> tuple[tuple[Level, str, str, str], ...]:
+    """The identity of the findings shown, ignoring byte sizes and mtimes that drift on a live
+    host."""
+    return tuple((f.level, f.node, f.service, f.flag) for f in findings)
 
 
 def gone(collected: Collected) -> list[tuple[str, str, bool]]:

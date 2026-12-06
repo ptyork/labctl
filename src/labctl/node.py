@@ -33,6 +33,7 @@ class NodeError(Exception):
 # "elsewhere". $2's parents are created.
 _MOVE = """\
 set -e
+if [ -e "$2" ] || [ -L "$2" ]; then echo "target already exists: $2" >&2; exit 1; fi
 mkdir -p "$(dirname "$2")"
 if [ "$(stat -c %d "$1")" != "$(stat -c %d "$(dirname "$2")")" ]; then echo elsewhere; exit 0; fi
 mv -T -- "$1" "$2"

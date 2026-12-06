@@ -222,7 +222,7 @@ def copy(source: str, target: str) -> list[str]:
     tar = " ".join(_TAR)
     return [
         "docker", "run", "--rm", "-v", f"{source}:/s:ro", "-v", f"{target}:/d", HELPER,
-        "sh", "-c", f"tar -C /s {tar} -cpf - . | tar -C /d {tar} -xpf -",
+        "bash", "-o", "pipefail", "-c", f"tar -C /s {tar} -cpf - . | tar -C /d {tar} -xpf -",
     ]  # fmt: skip
 
 

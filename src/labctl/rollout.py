@@ -8,10 +8,16 @@ apply command confirms the plan first and words the ``Applied`` this returns.
 from __future__ import annotations
 
 import getpass
+import signal
 import socket
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from types import FrameType
+
+from rich.markup import escape
 
 from labctl import __version__
 from labctl.apply import ApplyError, Executor, RollbackFailed
@@ -20,10 +26,31 @@ from labctl.git_sync import Published, commit_applied, publish_applied
 from labctl.node import Node, NodeError, lock, unlock
 from labctl.planning import Planned, make_planned
 from labctl.progress import Progress
-from labctl.remote import node_remote
+from labctl.remote import RemoteError, node_remote
 from labctl.repo import ConfigRepo, TagInfo
 from labctl.settings import Secrets, Settings
 from labctl.state import Scope
+
+
+@contextmanager
+def _trap_termination() -> Iterator[None]:
+    """Turn SIGTERM/SIGHUP into KeyboardInterrupt in the main thread so apply rolls back cleanly."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _handle(signum: int, _frame: FrameType | None) -> None:
+        raise KeyboardInterrupt(f"interrupted by {signal.Signals(signum).name}")
+
+    signals = [signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        signals.append(signal.SIGHUP)
+    previous = {sig: signal.signal(sig, _handle) for sig in signals}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 @dataclass(frozen=True)
@@ -105,73 +132,94 @@ def roll_out(
     by = f"{getpass.getuser()}@{socket.gethostname()}"
     owner = f"{by} {datetime.now().isoformat(timespec='seconds')}"
     locked: list[str] = []
-    stuck = False  # the rollback failed: the locks stay
+    stuck = False  # locks stay if apply leaves nodes in an uncertain state
     tags: list[tuple[str, TagInfo]] = []
     try:
-        for node in targets:
-            lock(remotes[node], owner)
-            locked.append(node)
-        head = repo.head()
-        if head != planned.base:
-            raise ApplyError(
-                f"HEAD moved from {planned.base[:7]} to {head[:7]} since the plan; run apply again"
-            )
-        if repo.snapshot() != planned.tree:
-            raise ApplyError("The lab config changed since the plan; run apply again")
-        with collect(settings, scope, secrets, None, repo, planned.tree, locked=True) as again:
-            if again.errors:
+        with _trap_termination():
+            for node in targets:
+                lock(remotes[node], owner)
+                locked.append(node)
+            head = repo.head()
+            if head != planned.base:
                 raise ApplyError(
-                    "Cannot plan again under the lock:\n  " + "\n  ".join(again.errors)
+                    f"HEAD moved from {planned.base[:7]} to {head[:7]} since the plan; "
+                    "run apply again"
                 )
-            computed = make_planned(again, options)
-            if computed.works is None:
-                raise ApplyError(computed.work_error)
-            if not computed.same_as(planned):
-                raise ApplyError("The homelab changed since it was planned; run apply again")
-            tree, base = planned.tree, planned.base
-            executor = Executor(
-                say,
-                wait,
-                options.replace_stale,
-                tree=tree,
-                commit_with=lambda: commit_applied(repo, tree, base, message, say),
-                progress=progress,
-            )
-            say("")
-            try:
-                executor.run(
-                    {node: Node(remote) for node, remote in remotes.items()},
-                    computed.works,
-                    computed.plan,
+            if repo.snapshot() != planned.tree:
+                raise ApplyError("The lab config changed since the plan; run apply again")
+            with collect(settings, scope, secrets, None, repo, planned.tree, locked=True) as again:
+                if again.errors:
+                    raise ApplyError(
+                        "Cannot plan again under the lock:\n  " + "\n  ".join(again.errors)
+                    )
+                computed = make_planned(again, options)
+                if computed.works is None:
+                    raise ApplyError(computed.work_error)
+                if computed.reasons:
+                    why = "; ".join(computed.reasons)
+                    raise ApplyError(f"Cannot apply under the lock ({why}); run apply again")
+                if not computed.same_as(planned):
+                    raise ApplyError("The homelab changed since it was planned; run apply again")
+                tree, base = planned.tree, planned.base
+                executor = Executor(
+                    say,
+                    wait,
+                    options.replace_stale,
+                    tree=tree,
+                    commit_with=lambda: commit_applied(repo, tree, base, message, say),
+                    progress=progress,
                 )
-            except RollbackFailed:
-                stuck = True
-                raise
-            except NodeError as exc:  # already shown, with the rollback
-                raise ApplyError("Not applied: everything was rolled back") from exc
-            when = executor.when.isoformat(timespec="seconds")
-            for work in computed.works:
-                if work.node not in executor.recorded:
-                    continue
-                up = (
-                    computed.runtime.running.get(work.node, frozenset())
-                    if work.record_only
-                    else work.runtime.start
-                )
-                info = TagInfo(
-                    when,
-                    by,
-                    __version__,
-                    tuple(sorted(up)),
-                    work.desired.dirs,
-                    work.desired.env.host_ip,
-                    retired=again.nodes[work.node].retiring,
-                )
-                tags.append((work.node, info))
+                say("")
+                stuck = True  # unlock only once apply succeeds or rolls back cleanly
+                try:
+                    executor.run(
+                        {node: Node(remote) for node, remote in remotes.items()},
+                        computed.works,
+                        computed.plan,
+                    )
+                except RollbackFailed:
+                    raise
+                except NodeError as exc:  # already shown, with the rollback
+                    if executor.rolled_back:
+                        stuck = False
+                    raise ApplyError("Not applied: everything was rolled back") from exc
+                except BaseException as exc:
+                    if executor.rolled_back:
+                        stuck = False
+                        if isinstance(exc, KeyboardInterrupt):
+                            why = str(exc) or "interrupted"
+                            raise ApplyError(
+                                f"Not applied ({why}): everything was rolled back"
+                            ) from exc
+                    raise
+                else:
+                    stuck = False
+                when = executor.when.isoformat(timespec="seconds")
+                for work in computed.works:
+                    if work.node not in executor.recorded:
+                        continue
+                    up = (
+                        computed.runtime.running.get(work.node, frozenset())
+                        if work.record_only
+                        else work.runtime.start
+                    )
+                    info = TagInfo(
+                        when,
+                        by,
+                        __version__,
+                        tuple(sorted(up)),
+                        work.desired.dirs,
+                        work.desired.env.host_ip,
+                        retired=again.nodes[work.node].retiring,
+                    )
+                    tags.append((work.node, info))
     finally:
         if not stuck:
             for node in locked:
-                unlock(remotes[node])
+                try:
+                    unlock(remotes[node])
+                except RemoteError as exc:
+                    say(f"[yellow]![/] {node}: could not unlock: {escape(str(exc))}")
     advanced = repo.advance(executor.commit, planned.base)
     committed = executor.commit != planned.base
     published = publish_applied(repo, executor.commit, executor.stamp, tags, advanced, committed)

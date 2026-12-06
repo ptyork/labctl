@@ -22,6 +22,8 @@ $LABCTL_DOCKER overrides the docker CLI used for local compose resolution (defau
 from __future__ import annotations
 
 import os
+import re
+import tempfile
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -29,6 +31,16 @@ from pathlib import Path
 from typing import Any
 
 _SECRETS = "secrets.toml"
+_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+_TOML_ESCAPES = {
+    "\\": "\\\\",
+    '"': '\\"',
+    "\b": "\\b",
+    "\t": "\\t",
+    "\n": "\\n",
+    "\f": "\\f",
+    "\r": "\\r",
+}
 LAB_CONFIG_ENV = "LABCTL_LAB_CONFIG"
 
 
@@ -88,12 +100,12 @@ def read_scripts(path: Path) -> dict[str, str]:
 
 def write_config(path: Path, values: Mapping[str, str]) -> None:
     """Write VALUES as the [global] table, keeping the file's other tables ([scripts])."""
-    others = {
-        name: _strings(table)
+    others: dict[tuple[str, ...], Mapping[str, str]] = {
+        (name,): _strings(table)
         for name, table in _read_toml(path).items()
         if name != "global" and isinstance(table, dict)
     }
-    _write_tables(path, {"global": values, **others})
+    _write_tables(path, {("global",): values, **others})
 
 
 def check_value(setting: Setting, value: str) -> str | None:
@@ -123,9 +135,11 @@ class Secrets:
         return cls(global_=_strings(data.get("global", {})), nodes=nodes)
 
     def save(self, path: Path) -> None:
-        tables = {"global": self.global_, **{f"nodes.{n}": v for n, v in self.nodes.items()}}
-        _write_tables(path, tables)
-        path.chmod(0o600)
+        tables: dict[tuple[str, ...], Mapping[str, str]] = {
+            ("global",): self.global_,
+            **{("nodes", n): v for n, v in self.nodes.items()},
+        }
+        _write_tables(path, tables, mode=0o600)
 
     def get(self, node: str, key: str) -> str | None:
         """The value the node gets: its override, else the global value."""
@@ -156,19 +170,54 @@ def _strings(table: Mapping[str, object]) -> dict[str, str]:
     return {k: str(v) for k, v in table.items()}
 
 
-def _write_tables(path: Path, tables: Mapping[str, Mapping[str, str]]) -> None:
-    """String-valued tables, e.g. {"global": {...}, "nodes.frodo": {...}}; empty ones skipped."""
+def _write_tables(
+    path: Path, tables: Mapping[tuple[str, ...], Mapping[str, str]], mode: int | None = None
+) -> None:
+    """Atomically write string-valued TOML tables (empty ones skipped except [global])."""
     lines: list[str] = []
-    for name, values in tables.items():
-        if values or name == "global":
-            lines += [f"[{name}]", *(_toml_line(k, v) for k, v in sorted(values.items())), ""]
+    for parts, values in tables.items():
+        if values or tuple(parts) == ("global",):
+            header = ".".join(_toml_key(part) for part in parts)
+            lines += [f"[{header}]", *(_toml_line(k, v) for k, v in sorted(values.items())), ""]
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines), encoding="utf-8")
+    text = "\n".join(lines)
+    tmp: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
+        ) as handle:
+            tmp = handle.name
+            handle.write(text)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+
+
+def _toml_key(key: str) -> str:
+    return key if _BARE_KEY.fullmatch(key) else _toml_string(key)
+
+
+def _toml_string(value: str) -> str:
+    out: list[str] = []
+    for ch in value:
+        if ch in _TOML_ESCAPES:
+            out.append(_TOML_ESCAPES[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return f'"{"".join(out)}"'
 
 
 def _toml_line(key: str, value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f'{key} = "{escaped}"'
+    return f"{_toml_key(key)} = {_toml_string(value)}"
 
 
 @dataclass(frozen=True)

@@ -116,6 +116,94 @@ def test_apply_stops_when_the_lab_config_changed_since_the_plan(
     assert locks == []  # unlocked again
 
 
+def test_apply_stops_when_under_lock_plan_is_blocked_and_unlocks_best_effort(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import nullcontext
+
+    from labctl.remote import RemoteError
+
+    locks: list[str] = []
+    monkeypatch.setattr(rollout, "lock", lambda remote, owner: locks.append(remote.host))
+
+    def flaky_unlock(remote: Any) -> None:
+        locks.remove(remote.host)
+        if remote.host == "cirdan":
+            raise RemoteError("cirdan: unreachable")
+
+    monkeypatch.setattr(rollout, "unlock", flaky_unlock)
+    monkeypatch.setattr(
+        rollout, "collect", lambda *args, **kwargs: nullcontext(type("C", (), {"errors": []})())
+    )
+    repo = ConfigRepo.open(root)
+    settings = Settings(lab_config=root, config_dir=tmp_path / "config")
+    options = planning.Options((), False, (), False)
+    tree, base = repo.snapshot(), repo.head()
+    planned = planning.Planned(tree=tree, base=base, options=options, works=())
+    blocked = planning.Planned(
+        tree=tree, base=base, options=options, works=(), reasons=("1 check failed",)
+    )
+    monkeypatch.setattr(rollout, "make_planned", lambda again, opts: blocked)
+
+    said: list[str] = []
+    with pytest.raises(ApplyError, match="Cannot apply under the lock \\(1 check failed\\)"):
+        rollout.roll_out(
+            settings, Scope(), Secrets(), planned, ["cirdan", "frodo"], 5, repo, say=said.append
+        )
+    assert locks == []  # frodo still unlocked even though cirdan failed to unlock
+    assert any("could not unlock" in line for line in said)
+
+
+def test_apply_keeps_locks_on_interrupted_rollback_and_unlocks_on_clean_interrupt(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import nullcontext
+
+    from labctl.apply import RollbackFailed
+
+    locks: list[str] = []
+    monkeypatch.setattr(rollout, "lock", lambda remote, owner: locks.append(remote.host))
+    monkeypatch.setattr(rollout, "unlock", lambda remote: locks.remove(remote.host))
+    monkeypatch.setattr(
+        rollout, "collect", lambda *args, **kwargs: nullcontext(type("C", (), {"errors": []})())
+    )
+    repo = ConfigRepo.open(root)
+    settings = Settings(lab_config=root, config_dir=tmp_path / "config")
+    options = planning.Options((), False, (), False)
+    tree, base = repo.snapshot(), repo.head()
+    planned = planning.Planned(tree=tree, base=base, options=options, works=())
+    monkeypatch.setattr(rollout, "make_planned", lambda again, opts: planned)
+
+    # Clean rollback on KeyboardInterrupt -> unlocks and raises ApplyError
+    class CleanInterruptExecutor:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.rolled_back = False
+
+        def run(self, *args: Any, **kwargs: Any) -> None:
+            self.rolled_back = True
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(rollout, "Executor", CleanInterruptExecutor)
+    with pytest.raises(
+        ApplyError, match=r"Not applied \(interrupted\): everything was rolled back"
+    ):
+        rollout.roll_out(settings, Scope(), Secrets(), planned, ["cirdan"], 5, repo)
+    assert locks == []
+
+    # Interrupted rollback -> RollbackFailed keeps locks
+    class StuckExecutor:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.rolled_back = False
+
+        def run(self, *args: Any, **kwargs: Any) -> None:
+            raise RollbackFailed("rollback was interrupted; the locks stay in place")
+
+    monkeypatch.setattr(rollout, "Executor", StuckExecutor)
+    with pytest.raises(RollbackFailed, match="locks stay in place"):
+        rollout.roll_out(settings, Scope(), Secrets(), planned, ["cirdan"], 5, repo)
+    assert locks == ["cirdan"]
+
+
 def test_once_applied_the_snapshot_is_committed_and_the_branch_moves(root: Path) -> None:
     repo = ConfigRepo.open(root)
     head = repo.head()

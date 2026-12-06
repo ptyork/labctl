@@ -74,7 +74,7 @@ from labctl.layout import (
     SIDECAR,
     archive_name,
 )
-from labctl.moves import VOLUME, Move, move_paths
+from labctl.moves import DATA, VOLUME, Move, move_paths
 from labctl.node import Node, NodeError
 from labctl.planner import Migrate, Plan, Remove, Restore, archived_keys
 from labctl.progress import Progress, Step
@@ -272,6 +272,8 @@ class Executor:
     progress: Progress | None = None
     # Each node's containers before this run touched it.
     before: dict[str, Snapshot] = field(default_factory=dict)
+    # True once a failed or interrupted run completed rollback without errors.
+    rolled_back: bool = False
 
     @property
     def steps(self) -> Progress:
@@ -306,9 +308,10 @@ class Executor:
         migrates = [op for op in plan.operations if isinstance(op, Migrate)]
         restores = [op for op in plan.operations if isinstance(op, Restore)]
         changes = [work for work in works if not work.record_only]
-        for work in changes:
-            self.before[work.node] = nodes[work.node].snapshot()
+        self.rolled_back = False
         try:
+            for work in changes:
+                self.before[work.node] = nodes[work.node].snapshot()
             with self.steps:
                 for work in changes:
                     self._clear_the_way(nodes[work.node], work, undo)
@@ -320,9 +323,6 @@ class Executor:
                     self._node(nodes[work.node], work, undo)
                 for work in changes:
                     self._archive(nodes[work.node], work, undo)
-            for node in nodes.values():
-                for problem in node.delete_moved_away():
-                    self.say(f"[yellow]![/] {node.name}: {escape(problem)}")
             self.say("")
             for work in works:
                 done = "recorded (nothing to change)" if work.record_only else "applied"
@@ -332,8 +332,11 @@ class Executor:
                 self.commit = self.commit_with()
             for work in works:
                 self._record(nodes[work.node], work)
-        except Exception as exc:
-            self.say(f"[bold red]✗[/] {escape(str(exc))}")
+        except BaseException as exc:
+            reason = str(exc) or (
+                "interrupted" if isinstance(exc, KeyboardInterrupt) else type(exc).__name__
+            )
+            self.say(f"[bold red]✗[/] {escape(reason)}")
             self.say("Rolling back")
             failures = []
             for label, action in reversed(undo):
@@ -342,13 +345,25 @@ class Executor:
                     action()
                 except Exception as undo_exc:  # keep undoing the rest
                     failures.append(f"{label}: {undo_exc}")
-            self._check_rolled_back(nodes, changes)
+                except BaseException as undo_exc:
+                    raise RollbackFailed(
+                        "rollback was interrupted; the locks stay in place"
+                    ) from undo_exc
             if failures:
+                self._check_rolled_back(nodes, changes)
                 raise RollbackFailed(
                     "apply failed and the rollback did too; the locks stay in place:\n  "
                     + "\n  ".join(failures)
                 ) from exc
+            self.rolled_back = True
+            try:
+                self._check_rolled_back(nodes, changes)
+            except BaseException:
+                pass
             raise
+        for node in nodes.values():
+            for problem in node.delete_moved_away():
+                self.say(f"[yellow]![/] {node.name}: {escape(problem)}")
         for work in changes:
             self._report_not_started(work)
 
@@ -356,6 +371,8 @@ class Executor:
         """After a rollback: a warning for each service that ran before the apply and does not
         now."""
         for work in works:
+            if work.node not in self.before:
+                continue
             try:
                 missing = not_up_again(self.before[work.node], nodes[work.node].snapshot())
             except Exception:  # the node may be the reason for the rollback
@@ -632,7 +649,9 @@ class Executor:
             self._refuse_stale(node, key)
             aside = f"{root}/{ARCHIVE_DIR}/{key}-{self.stamp}"
             back = node.move(f"{root}/{key}", aside)
-            undo.append((f"restore {key} on {node.name}", back))
+            undo.append(
+                (f"restore {key} on {node.name}", partial(self._unarchive, node, aside, back))
+            )
             self._sidecar(node, root, key, "replaced", work.old_services)
         elif state == "empty":
             node.helper(root, 'rmdir "/x/$1"', key)
@@ -737,8 +756,13 @@ class Executor:
     def _unarchive_volume(
         node: Node, root: str, name: str, entry: str, labels: Mapping[str, str]
     ) -> None:
+        archived = f"{root}/{entry}"
         node.volume_create(name, labels)
-        node.copy(f"{root}/{entry}", name)
+        node.copy(archived, name)
+        if node.sums(archived) != node.sums(name):
+            raise ApplyError(
+                f"{node.name}: restoring volume {name} differs from archive {entry}; archive kept"
+            )
         node.helper(root, f'rm -rf -- "/x/$1" "/x/$1{SIDECAR}"', entry)
 
     def _sidecar(
@@ -804,6 +828,9 @@ class Executor:
                 continue
             node.log(f"move {now} -> {new}")
             with self.steps.step(work.node, f"move {now} → {new}"):
+                if move.kind == DATA:
+                    root = new.removesuffix("/" + move.new)
+                    self._clear(node, root, move.new, undo, work)
                 back = node.move(now, new)
             undo.append((f"move {new} back", back))
 
@@ -885,8 +912,8 @@ class Executor:
                 raise ApplyError(f"{work.node}: the copy {label} differs from the original")
 
     def _wait_up(self, node: Node, work: NodeWork, stack: Stack, step: Step) -> None:
-        """Until every service of the stack runs (healthy, where it has a healthcheck), but those
-        left created and not started; the step says what is still pending."""
+        """Until every service of the stack runs (healthy, where it has a healthcheck) or, for
+        one-shot services, exited cleanly; services left created and not started are skipped."""
         home = work.desired.dirs.deploy_dir
         expected = [
             service.name
@@ -894,9 +921,11 @@ class Executor:
             if service.stack == stack.name
             and service.name not in {*work.runtime.defer, *work.runtime.stay_down}
         ]
+        one_shot = _one_shot_services(work.desired, stack.name)
         deadline = time.monotonic() + self.wait
         while True:
             pending, failed = [], []
+            completed = 0
             ps = node.run(
                 *docker.compose(*docker.stack_args(stack), "ps", "--all", "--format", "json"),
                 cwd=home,
@@ -905,13 +934,29 @@ class Executor:
             for service in expected:
                 row = rows.get(service, {})
                 state, health = row.get("State", ""), row.get("Health", "")
-                if state in ("exited", "dead") or health == "unhealthy":
-                    failed.append(f"{service} ({state}{', ' + health if health else ''})")
+                exit_code = row.get("ExitCode")
+                if (
+                    state == "exited"
+                    and exit_code == 0
+                    and health in ("", "healthy")
+                    and service in one_shot
+                ):
+                    completed += 1
+                elif state in ("exited", "dead") or health == "unhealthy":
+                    detail = state
+                    if state == "exited" and exit_code not in (None, 0):
+                        detail = f"{state} ({exit_code})"
+                    if health:
+                        detail = f"{detail}, {health}"
+                    failed.append(f"{service} ({detail})")
                 elif state != "running" or health not in ("", "healthy"):
                     pending.append(f"{service} ({state or 'no container'})")
             if failed:
                 raise ApplyError(f"{work.node}: not running: {', '.join(failed)}")
-            running = f"{len(expected) - len(pending)}/{len(expected)} running"
+            up = len(expected) - len(pending) - completed
+            running = f"{up}/{len(expected)} running"
+            if completed:
+                running = f"{running}, {completed} completed"
             if not pending:
                 step.result = running
                 return
@@ -991,3 +1036,26 @@ class Executor:
             node.upload(Path(tmp), home)
         node.script(f'printf "%s\\n" "$1" > "$HOME/{HOME_POINTER}"', home)
         self.recorded.append(work.node)
+
+
+def _one_shot_services(desired: Desired, stack: str) -> frozenset[str]:
+    """Services in ``stack`` allowed to exit cleanly (exit code 0) instead of staying running:
+    those whose restart policy does not restart on clean exit, or waited on with
+    ``condition: service_completed_successfully``."""
+    services = (desired.configs.get(stack) or {}).get("services") or {}
+    allowed: set[str] = set()
+    for name, cfg in services.items():
+        if not isinstance(cfg, Mapping):
+            continue
+        policy = str(cfg.get("restart") or "no")
+        if policy == "no" or policy.startswith("on-failure"):
+            allowed.add(name)
+        depends = cfg.get("depends_on")
+        if isinstance(depends, Mapping):
+            for dep, opts in depends.items():
+                if (
+                    isinstance(opts, Mapping)
+                    and opts.get("condition") == "service_completed_successfully"
+                ):
+                    allowed.add(str(dep))
+    return frozenset(allowed)

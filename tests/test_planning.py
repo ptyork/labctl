@@ -124,3 +124,29 @@ def test_the_plan_as_shown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         "",
         "1 add, 1 remove, 1 unchanged",
     ]
+
+
+def test_same_as_notices_new_blockers_and_findings_but_ignores_size_drift(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from labctl.checks import Finding, Level
+
+    base = make_planned(collected(tmp_path, ("plex",), ("plex",)), OPTIONS)
+    warn_a = replace(base, findings=(Finding(Level.WARN, "cirdan", "plex", "10 GB free"),))
+    warn_b = replace(base, findings=(Finding(Level.WARN, "cirdan", "plex", "9.9 GB free"),))
+    block = replace(
+        base,
+        findings=(Finding(Level.BLOCK, "cirdan", "plex", "out of space"),),
+        reasons=("1 check failed",),
+    )
+    assert warn_a.same_as(warn_b)
+    assert not warn_a.same_as(base)
+    assert not block.same_as(base)
+
+
+def test_deployed_stack_file_that_stops_resolving_blocks_plan(tmp_path: Path) -> None:
+    found = collected(tmp_path, (), ("plex",))
+    found.nodes["cirdan"].desired.not_stacks["docker-compose.yml"] = "invalid yaml"
+    planned = make_planned(found, OPTIONS)
+    assert planned.reasons == ("problems above",)
+    assert any("was a deployed stack and no longer resolves" in p for p in planned.lab_problems)

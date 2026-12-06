@@ -59,8 +59,9 @@ from labctl.bundle import (
     stack_candidates,
     top_level,
 )
+from labctl.changes import SECRET_NAME
 from labctl.compose import ComposeError, reduce_stacks
-from labctl.envfile import EnvError, Prompt, preview_env
+from labctl.envfile import EnvError, Prompt, parse_env, preview_env
 from labctl.layout import HOME_POINTER, LOCK, MANAGED, RECORD
 from labctl.remote import (
     CONNECT_TIMEOUT,
@@ -236,6 +237,8 @@ class NodeView:
     unread: str = ""
     # Applied before, its folder gone from nodes/: wanted empty.
     retiring: bool = False
+    # Secret values found in the node's deployed .env (so rotated secrets stay masked in diffs).
+    recorded_secrets: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -415,6 +418,7 @@ class NodeRead:
     state: NodeState | None = None  # its stacks (None: no DEPLOY_DIR yet)
     unreachable: str = ""  # why ssh could not reach it
     error: str = ""  # why it could not be read
+    recorded_secrets: frozenset[str] = frozenset()
 
 
 def _read_all(
@@ -495,7 +499,16 @@ def read_remote(
         return NodeRead(
             node, on_node, home, moved_from, error=f"cannot read the stacks in {home}: {exc}"
         )
-    return NodeRead(node, on_node, home, moved_from, state)
+    env_path = folder / ".env"
+    recorded_secrets: frozenset[str] = frozenset()
+    if env_path.is_file():
+        current_env = parse_env(env_path.read_text(encoding="utf-8", errors="replace"))
+        recorded_secrets = frozenset(
+            value
+            for key, value in current_env.items()
+            if value and (key in desired.env.secret_keys or SECRET_NAME.search(key))
+        )
+    return NodeRead(node, on_node, home, moved_from, state, recorded_secrets=recorded_secrets)
 
 
 def _nothing_there(read: NodeRead) -> bool:
@@ -553,6 +566,7 @@ def _collect_remote(
     state = found.state or NodeState.of(node)
     view.recorded = state
     view.recorded_dirs = applied.dirs if applied else desired.dirs
+    view.recorded_secrets = found.recorded_secrets
     view.gone = tuple(sorted(set(on_node.projects) - set(state.stacks)))
 
     if applied is None:

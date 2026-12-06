@@ -156,3 +156,36 @@ def test_the_summary_counts_and_says_why_apply_is_blocked(shown: Console) -> Non
     assert shown.export_text().strip() == (
         "2 update, 0 unchanged, files differ on 2 nodes, 1 in the way — blocked: 1 check failed"
     )
+
+
+def test_rotated_secrets_stay_masked_in_diffs_and_prompts_hide_secrets(
+    shown: Console, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from labctl.changes import HIDDEN, definition_changes
+    from labctl.cli import menu, prompts
+    from labctl.compose import canonical
+
+    env = CompiledEnv(values={"DB_PASS": "new-secret"}, secret_keys=("DB_PASS",))
+    state = NodeState.of("cirdan", Service("app", stack="main"), stacks=[Stack("main", ("c.yml",))])
+    collected = Collected.of({"cirdan": Desired("cirdan", Path(), env, {"main": {}}, state, {})})
+    collected.nodes["cirdan"].recorded_secrets = frozenset({"old-secret"})
+
+    secrets = render._secrets(collected)
+    lines = definition_changes(
+        canonical({"environment": {"DATABASE_URL": "postgres://u:old-secret@db/app"}}),
+        canonical({"environment": {"DATABASE_URL": "postgres://u:new-secret@db/app"}}),
+        secrets=secrets,
+    )
+    assert lines == [
+        f"environment: DATABASE_URL postgres://u:{HIDDEN}@db/app → postgres://u:{HIDDEN}@db/app"
+    ]
+
+    monkeypatch.setattr(prompts, "console", shown)
+    monkeypatch.setattr(menu, "edit_text", lambda *args, **kwargs: "super-secret")
+    assert prompts.prompt_value("cirdan", "DB_PASS", True, "") == "super-secret"
+    secret_out = shown.export_text()
+    assert "super-secret" not in secret_out
+    assert "cirdan: DB_PASS saved to secrets.toml" in secret_out
+
+    assert prompts.prompt_value("cirdan", "TZ", False, "UTC") == "super-secret"
+    assert "cirdan: TZ = super-secret, saved to nodes/cirdan/node.env" in shown.export_text()
