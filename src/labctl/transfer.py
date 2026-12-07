@@ -48,8 +48,20 @@ _PROGRESS_INTERVAL = 0.25  # seconds between progress callbacks
 _DD_BYTES = re.compile(r"(\d+)\s+bytes\b.*\bcopied\b")
 _RSYNC_BYTES = re.compile(r"^\s*([\d,]+)B?\s+\d+%")
 _RSYNC_CHK = re.compile(r"\(xfr#(\d+),\s*(to|ir)-chk=(\d+)/(\d+)\)")
-_RSYNC_FLIST = re.compile(r"^\s*([\d,]+)\s+files(?:\.\.\.|\s+to\s+consider)")
+_RSYNC_FLIST_SCAN = re.compile(r"^\s*([\d,]+)\s+files\.\.\.")
+_RSYNC_FLIST_DONE = re.compile(r"^\s*([\d,]+)\s+files\s+to\s+consider")
+_RSYNC_CHK_COUNT = re.compile(r"^@@CHK@@\s+(\d+)$")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+
+# BusyBox/GNU awk filter run inside the source container to compress rsync's name2 output into
+# periodic @@CHK@@ counts while passing flist2 and progress2 lines straight through unbuffered.
+_RSYNC_PROGRESS_AWK = (
+    r"/files(\.\.\.| to consider)/ || /^[[:space:]]*[0-9,]+B?[[:space:]]+[0-9]+%/ "
+    r"{ print; fflush(); next } "
+    r'/ is uptodate$/ { n++; if (n % 250 == 0) { printf "@@CHK@@ %d\n", n; fflush() } next } '
+    r"/^rsync/ { print; fflush(); next } "
+    r'END { if (n > 0) { printf "@@CHK@@ %d\n", n; fflush() } }'
+)
 
 ProgressCallback = Callable[[int], None]
 
@@ -202,16 +214,43 @@ def _parse_rsync_bytes(line: str) -> int | None:
 
 
 def parse_rsync_progress(line: str, prev: TransferProgress) -> TransferProgress | None:
-    """Parse one ``rsync --info=progress2,flist2`` line into an updated ``TransferProgress``."""
-    flist = _RSYNC_FLIST.match(line)
-    if flist:
+    """Parse one filtered ``rsync --info=progress2,flist2,name2`` line into ``TransferProgress``."""
+    stripped = line.strip()
+    flist_done = _RSYNC_FLIST_DONE.match(stripped)
+    if flist_done:
         return TransferProgress(
             bytes_done=prev.bytes_done,
             bytes_total=prev.bytes_total,
             files_done=0,
-            files_total=int(flist.group(1).replace(",", "")),
+            files_total=int(flist_done.group(1).replace(",", "")),
+            files_transferred=prev.files_transferred,
+            phase="syncing",
+        )
+    flist_scan = _RSYNC_FLIST_SCAN.match(stripped)
+    if flist_scan:
+        return TransferProgress(
+            bytes_done=prev.bytes_done,
+            bytes_total=prev.bytes_total,
+            files_done=0,
+            files_total=int(flist_scan.group(1).replace(",", "")),
             files_transferred=prev.files_transferred,
             phase="scanning",
+        )
+    chk_count = _RSYNC_CHK_COUNT.match(stripped)
+    if chk_count:
+        checked = int(chk_count.group(1))
+        total = prev.files_total
+        done = max(prev.files_done, checked)
+        if total is not None:
+            done = min(done, total)
+        return TransferProgress(
+            bytes_done=prev.bytes_done,
+            bytes_total=prev.bytes_total,
+            files_done=done,
+            files_total=total,
+            files_transferred=prev.files_transferred,
+            phase="syncing",
+            incremental=prev.incremental,
         )
     bmatch = _RSYNC_BYTES.match(line)
     if not bmatch:
@@ -227,7 +266,7 @@ def parse_rsync_progress(line: str, prev: TransferProgress) -> TransferProgress 
         incremental = chk.group(2) == "ir"
         rem, total = int(chk.group(3)), int(chk.group(4))
         files_total = total
-        files_done = max(total - rem, 0)
+        files_done = max(prev.files_done, max(total - rem, 0))
     return TransferProgress(
         bytes_done=bytes_done,
         bytes_total=prev.bytes_total,
@@ -257,7 +296,7 @@ def _clean_errors(text: str) -> str:
             continue
         if line.startswith((docker.SRC_SHA256_MARK, docker.DST_SHA256_MARK)):
             continue
-        if _DD_BYTES.search(line) or _RSYNC_BYTES.match(line):
+        if _DD_BYTES.search(line) or _RSYNC_BYTES.match(line) or _RSYNC_CHK_COUNT.match(line):
             continue
         if re.fullmatch(r"\d+\+\d+ records (in|out)", line):
             continue
@@ -778,7 +817,7 @@ done
                 "--numeric-ids",
                 "--sparse",
                 "--no-inc-recursive",
-                "--info=progress2,flist2",
+                "--info=progress2,flist2,name2",
             ]
             if whole_file:
                 flags.append("--whole-file")
@@ -792,8 +831,10 @@ done
             else:
                 src_args = ["./"]
             rsync_cmd = ["stdbuf", "-o0", "rsync", *flags, "-e", rsh, *src_args, dest]
+            awk_cmd = ["awk", "-v", "RS=[\\r\\n]", _RSYNC_PROGRESS_AWK]
+            pipeline = f"{shlex.join(rsync_cmd)} | {shlex.join(awk_cmd)}"
 
-            script_lines = ["set -euo pipefail", "cd /src", shlex.join(rsync_cmd)]
+            script_lines = ["set -euo pipefail", "cd /src", pipeline]
             if checksum_since is not None:
                 # Re-verify files modified during Pass 1 with --checksum to prevent same-second
                 # mtime torn-read races on active databases (typically only a handful of files).

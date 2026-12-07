@@ -56,12 +56,21 @@ def test_progress_and_hash_parsers() -> None:
 
 def test_parse_rsync_progress_and_bars() -> None:
     p0 = transfer.TransferProgress(bytes_total=1000 * 1024**2)
-    # flist2 scanning phase
+    # flist2 scanning phase -> finishes at "files to consider" -> @@CHK@@ advances progress
     p1 = transfer.parse_rsync_progress("  142,000 files...", p0)
     assert p1 is not None and p1.phase == "scanning" and p1.files_total == 142_000
     scan_bars = transfer.make_transfer_bars(p1, 2.0, "direct")
     assert [b.name for b in scan_bars] == ["files"]
     assert scan_bars[0].fraction is None and "142k entries found (direct)" in scan_bars[0].text
+
+    p1_done = transfer.parse_rsync_progress("230,000 files to consider", p1)
+    assert p1_done is not None and p1_done.phase == "syncing" and p1_done.files_total == 230_000
+    p1_chk = transfer.parse_rsync_progress("@@CHK@@ 115000", p1_done)
+    assert p1_chk is not None and p1_chk.files_done == 115_000 and p1_chk.phase == "syncing"
+    chk_bars = transfer.make_transfer_bars(p1_chk, 10.0, "direct")
+    assert [b.name for b in chk_bars] == ["files", "time"]
+    assert chk_bars[0].fraction == pytest.approx(0.5)
+    assert "~10s remaining" in chk_bars[1].text
 
     # 0 B delta check shows files + time bars (no useless 0 B data bar)
     p2 = transfer.parse_rsync_progress(
