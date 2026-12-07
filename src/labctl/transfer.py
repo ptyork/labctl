@@ -47,7 +47,7 @@ _PROGRESS_INTERVAL = 0.25  # seconds between progress callbacks
 
 _DD_BYTES = re.compile(r"(\d+)\s+bytes\b.*\bcopied\b")
 _RSYNC_BYTES = re.compile(r"^\s*([\d,]+)B?\s+\d+%")
-_RSYNC_CHK = re.compile(r"\(xfr#(\d+),\s*(?:to|ir)-chk=(\d+)/(\d+)\)")
+_RSYNC_CHK = re.compile(r"\(xfr#(\d+),\s*(to|ir)-chk=(\d+)/(\d+)\)")
 _RSYNC_FLIST = re.compile(r"^\s*([\d,]+)\s+files(?:\.\.\.|\s+to\s+consider)")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 
@@ -64,6 +64,7 @@ class TransferProgress:
     files_total: int | None = None
     files_transferred: int = 0
     phase: str = ""  # "scanning", "syncing", "copying"
+    incremental: bool = False  # True if rsync reported ir-chk (partial file list total)
 
 
 RsyncProgressCallback = Callable[[TransferProgress], None]
@@ -127,17 +128,21 @@ def make_transfer_bars(
         bars.append(ProgressBar("files", None, f"{found} files found{suffix}", status="scanning"))
     elif prog.files_total and prog.files_total > 0:
         done_f = min(prog.files_done, prog.files_total)
-        frac_f = done_f / prog.files_total
-        text_f = f"{human_count(done_f)} / {human_count(prog.files_total)} files"
+        if prog.incremental:
+            text_f = f"{human_count(done_f)} / {human_count(prog.files_total)}+ files"
+            frac_f: float | None = None
+        else:
+            frac_f = done_f / prog.files_total
+            text_f = f"{human_count(done_f)} / {human_count(prog.files_total)} files"
         if prog.bytes_done == 0:
             text_f += f" checked (0 B changed){suffix}"
-        bars.append(ProgressBar("files", frac_f, text_f))
+        bars.append(ProgressBar("files", frac_f, text_f, status="scanning"))
 
-    # Time bar (ETA based on byte progress when total size is known, else file progress).
+    # Time bar (ETA based on byte progress when total size is known, else non-incremental files).
     eta_frac: float | None = None
     if prog.bytes_done > 0 and prog.bytes_total and prog.bytes_total > 0:
         eta_frac = min(prog.bytes_done / prog.bytes_total, 1.0)
-    elif prog.files_done > 0 and prog.files_total and prog.files_total > 0:
+    elif not prog.incremental and prog.files_done > 0 and prog.files_total and prog.files_total > 0:
         eta_frac = min(prog.files_done / prog.files_total, 1.0)
     if eta_frac is not None and elapsed >= 1.0 and 0.01 <= eta_frac < 1.0:
         rem = int(elapsed * (1.0 - eta_frac) / eta_frac)
@@ -215,10 +220,12 @@ def parse_rsync_progress(line: str, prev: TransferProgress) -> TransferProgress 
     files_done = prev.files_done
     files_total = prev.files_total
     files_xfr = prev.files_transferred
+    incremental = prev.incremental
     chk = _RSYNC_CHK.search(line)
     if chk:
         files_xfr = int(chk.group(1))
-        rem, total = int(chk.group(2)), int(chk.group(3))
+        incremental = chk.group(2) == "ir"
+        rem, total = int(chk.group(3)), int(chk.group(4))
         files_total = total
         files_done = max(total - rem, 0)
     return TransferProgress(
@@ -228,6 +235,7 @@ def parse_rsync_progress(line: str, prev: TransferProgress) -> TransferProgress 
         files_total=files_total,
         files_transferred=files_xfr,
         phase="syncing",
+        incremental=incremental,
     )
 
 
@@ -765,7 +773,13 @@ done
         dst_path = f"/dst/{s.dst_folder}/" if s.dst_folder else "/dst/"
         dest = f"{s.target_user}@{s.connect_host}:{dst_path}"
         with self._copy_dest_dir(copy_dest) as ref_path:
-            flags = ["-aHAX", "--numeric-ids", "--sparse", "--info=progress2,flist2"]
+            flags = [
+                "-aHAX",
+                "--numeric-ids",
+                "--sparse",
+                "--no-inc-recursive",
+                "--info=progress2,flist2",
+            ]
             if whole_file:
                 flags.append("--whole-file")
             if delete:
@@ -777,7 +791,7 @@ done
                 src_args = ["--", *self.src_paths]
             else:
                 src_args = ["./"]
-            rsync_cmd = ["stdbuf", "-oL", "rsync", *flags, "-e", rsh, *src_args, dest]
+            rsync_cmd = ["stdbuf", "-o0", "rsync", *flags, "-e", rsh, *src_args, dest]
 
             script_lines = ["set -euo pipefail", "cd /src", shlex.join(rsync_cmd)]
             if checksum_since is not None:

@@ -57,19 +57,19 @@ def format_elapsed(seconds: float) -> str:
 
 def render_bar(fraction: float | None, width: int = BAR_WIDTH, status: str = "...") -> Text:
     """A ``width``-character bar with centered percentage (filled left-to-right via style)."""
-    bar = Text("[", style="dim")
+    bar = Text("[", style="bright_white")
     if fraction is None:
-        bar.append(status[:width].center(width), style="cyan on grey23")
+        bar.append(status[:width].center(width), style="bold bright_cyan on grey15")
     else:
         clamped = max(0.0, min(1.0, fraction))
         pct = int(round(clamped * 100))
         filled = int(round(clamped * width))
         label = f"{pct}%".center(width)
         if filled > 0:
-            bar.append(label[:filled], style="bold black on green")
+            bar.append(label[:filled], style="bold bright_white on deep_sky_blue4")
         if filled < width:
-            bar.append(label[filled:], style="grey78 on grey23")
-    bar.append("]", style="dim")
+            bar.append(label[filled:], style="bold bright_white on grey15")
+    bar.append("]", style="bright_white")
     return bar
 
 
@@ -99,34 +99,34 @@ class _Line:
     current: Step | None = None
 
     def render(self) -> Group:
-        rows: list[Text] = [Text(self.node, style="bold")]
+        rows: list[Text] = [Text(self.node, style="bold bright_white")]
         for kind, what in self.done:
             row = Text("  ")
             if kind == "info":
-                row.append("· ", style="dim")
-                row.append(what, style="dim")
+                row.append("· ", style="bright_cyan")
+                row.append(what, style="bright_white")
             elif kind == "ok":
-                row.append("✓", style="bold green")
+                row.append("✓", style="bold bright_green")
                 row.append(f" {what}")
             else:
-                row.append("✗", style="bold red")
+                row.append("✗", style="bold bright_red")
                 row.append(f" {what}")
             rows.append(row)
         if self.current is not None:
             step = self.current
             elapsed = int(time.monotonic() - step.started)
             active = Text("  ")
-            active.append("…", style="bold cyan")
+            active.append("…", style="bold bright_cyan")
             active.append(f" {step.label}")
             if step.detail:
                 active.append(f": {step.detail}")
-            active.append(f" ({elapsed // 60}:{elapsed % 60:02d})", style="dim")
+            active.append(f" ({elapsed // 60}:{elapsed % 60:02d})", style="bright_cyan")
             rows.append(active)
             if step.bars:
                 name_w = max(len(bar.name) for bar in step.bars) + 1
                 for bar in step.bars:
                     brow = Text("      ")
-                    brow.append(f"{bar.name}:".ljust(name_w), style="dim")
+                    brow.append(f"{bar.name}:".ljust(name_w), style="bright_white")
                     brow.append(" ")
                     brow.append_text(render_bar(bar.fraction, status=bar.status))
                     if bar.text:
@@ -171,7 +171,7 @@ class Progress:
         line = self.lines.setdefault(node, _Line(node))
         line.done.append(("info", message))
         if self.live is None:
-            self.say(f"[dim]  · {node}: {escape(message)}[/]")
+            self.say(f"[bright_cyan]  ·[/] {node}: {escape(message)}")
 
     @contextmanager
     def step(self, node: str, label: str) -> Iterator[Step]:

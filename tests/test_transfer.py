@@ -74,15 +74,25 @@ def test_parse_rsync_progress_and_bars() -> None:
     assert "0 B changed" in delta_bars[0].text
     assert "~10s remaining" in delta_bars[1].text
 
-    # Active transfer shows data + files + time bars
+    # Active transfer with full file list (to-chk) shows accurate data + files + time bars
     p3 = transfer.parse_rsync_progress(
-        "    524,288,000B  50%   50.00MB/s    0:00:10 (xfr#1000, ir-chk=1000/2000)", p0
+        "    524,288,000B  50%   50.00MB/s    0:00:10 (xfr#1000, to-chk=1000/2000)", p0
     )
     assert p3 is not None and p3.bytes_done == 524_288_000 and p3.files_transferred == 1000
+    assert not p3.incremental
     bars = transfer.make_transfer_bars(p3, 10.0, "direct")
     assert [b.name for b in bars] == ["data", "files", "time"]
     assert bars[0].fraction == pytest.approx(0.5)
     assert bars[1].fraction == pytest.approx(0.5)
+
+    # Incremental recursion (ir-chk) avoids misleading near-100% file percentages
+    p_inc = transfer.parse_rsync_progress(
+        "    524,288,000B  50%   50.00MB/s    0:00:10 (xfr#1000, ir-chk=1000/41300)", p0
+    )
+    assert p_inc is not None and p_inc.incremental
+    inc_bars = transfer.make_transfer_bars(p_inc, 10.0, "direct")
+    assert inc_bars[1].fraction is None
+    assert "40.3k / 41.3k+ files" in inc_bars[1].text
 
     # Archive reuse / delta with unknown bytes_total uses file progress for time ETA
     p_reuse = transfer.TransferProgress(
@@ -370,32 +380,35 @@ def test_real_docker_archive_reuse_and_parallel_clone(tmp_path: Path) -> None:
 
     node = Node(local)
     staging = ".labctl/incoming/sync-test"
-    reuse = node.inspect_archive_reuse(
-        str(appdata), staging, [("plexms", "plexms"), ("lidarr", "lidarr")]
-    )
-    assert reuse.reused == (("plexms", "plexms", "plexms-20261201-100000"),)
-    assert reuse.skipped == (("lidarr", "lidarr-20261202-100000", "removed"),)
-    assert reuse.resumed == ()
+    try:
+        reuse = node.inspect_archive_reuse(
+            str(appdata), staging, [("plexms", "plexms"), ("lidarr", "lidarr")]
+        )
+        assert reuse.reused == (("plexms", "plexms", "plexms-20261201-100000"),)
+        assert reuse.skipped == (("lidarr", "lidarr-20261202-100000", "removed"),)
+        assert reuse.resumed == ()
 
-    progress: list[tuple[int, int]] = []
-    cloned = node.clone_archive_parallel(
-        str(appdata),
-        staging,
-        [("plexms", "plexms-20261201-100000")],
-        on_progress=lambda d, t: progress.append((d, t)),
-    )
-    assert cloned == 3
-    assert progress and progress[0] == (0, 3) and progress[-1] == (3, 3)
-    assert (appdata / staging / "plexms" / "db.txt").read_text() == "newest\n"
-    assert (appdata / staging / "plexms" / "sub dir" / "a b.txt").read_text() == "nested\n"
-    assert (appdata / staging / "plexms" / "link").is_symlink()
-    # Original archive is completely untouched.
-    assert (arch / "plexms-20261201-100000" / "db.txt").read_text() == "newest\n"
+        progress: list[tuple[int, int]] = []
+        cloned = node.clone_archive_parallel(
+            str(appdata),
+            staging,
+            [("plexms", "plexms-20261201-100000")],
+            on_progress=lambda d, t: progress.append((d, t)),
+        )
+        assert cloned == 3
+        assert progress and progress[0] == (0, 3) and progress[-1] == (3, 3)
+        assert (appdata / staging / "plexms" / "db.txt").read_text() == "newest\n"
+        assert (appdata / staging / "plexms" / "sub dir" / "a b.txt").read_text() == "nested\n"
+        assert (appdata / staging / "plexms" / "link").is_symlink()
+        # Original archive is completely untouched.
+        assert (arch / "plexms-20261201-100000" / "db.txt").read_text() == "newest\n"
 
-    # Re-inspecting detects existing staged dir as resumed and does not re-reuse it.
-    reuse2 = node.inspect_archive_reuse(
-        str(appdata), staging, [("plexms", "plexms"), ("lidarr", "lidarr")]
-    )
-    assert reuse2.reused == ()
-    assert reuse2.resumed == ("plexms",)
-    assert reuse2.skipped == (("lidarr", "lidarr-20261202-100000", "removed"),)
+        # Re-inspecting detects existing staged dir as resumed and does not re-reuse it.
+        reuse2 = node.inspect_archive_reuse(
+            str(appdata), staging, [("plexms", "plexms"), ("lidarr", "lidarr")]
+        )
+        assert reuse2.reused == ()
+        assert reuse2.resumed == ("plexms",)
+        assert reuse2.skipped == (("lidarr", "lidarr-20261202-100000", "removed"),)
+    finally:
+        node.remove(str(appdata / ".labctl" / "incoming"))
