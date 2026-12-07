@@ -13,7 +13,13 @@ from labctl.compose import ComposeError
 from labctl.envfile import EnvError
 from labctl.ports import lab_clashes
 from labctl.repo import ConfigRepo
-from labctl.settings import Secrets, Settings, node_names
+from labctl.settings import (
+    Secrets,
+    Settings,
+    SettingsError,
+    node_names,
+    read_node_config,
+)
 from labctl.state import Scope
 
 
@@ -68,8 +74,9 @@ def check_node(
             a value, two services publishing the same host port.
     """
     try:
+        read_node_config((source or settings.lab_config) / "nodes", node)
         desired = resolve_desired(settings, node, secrets, work, None, source, offline=True)
-    except (ComposeError, EnvError) as exc:
+    except (ComposeError, EnvError, SettingsError) as exc:
         return Checked(node, errors=(str(exc),))
     missing = desired.env.placeholders
     if missing:

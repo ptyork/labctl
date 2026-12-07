@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from labctl.docker import set_helper_images
 from labctl.remote import Unreachable, set_ssh_users
 from labctl.repo import ConfigRepo
 from labctl.settings import Settings
@@ -53,12 +54,13 @@ def settings(tmp_path: Path) -> Settings:
 
 
 @pytest.fixture(autouse=True)
-def no_ssh_users() -> Iterator[None]:
-    """No node has an ssh user from the lab config, before or after a test (commands set them
-    for the whole process)."""
+def no_node_globals() -> Iterator[None]:
+    """Reset process-wide per-node ssh users and helper images around each test."""
     set_ssh_users({})
+    set_helper_images()
     yield
     set_ssh_users({})
+    set_helper_images()
 
 
 @pytest.fixture(autouse=True)

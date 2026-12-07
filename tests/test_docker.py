@@ -56,3 +56,20 @@ def test_copy_uses_pipefail() -> None:
         "pipefail",
         "-c",
     ]
+
+
+def test_configured_helper_image_applies_to_all_helper_commands() -> None:
+    docker.set_helper_images(
+        default="global/debian:slim",
+        nodes={"samwise": "samwise/debian:slim", "frodo": ""},
+        shared="shared/debian:slim",
+    )
+    assert "samwise/debian:slim" in docker.helper("/srv/appdata", "true", node="samwise")
+    assert "samwise/debian:slim" in docker.copy("/srv/a", "/srv/b", node="samwise")
+    assert "samwise/debian:slim" in docker.tar_out("/srv/appdata", node="samwise")
+    assert "samwise/debian:slim" in docker.tar_in("/srv/appdata", node="samwise")
+    assert "global/debian:slim" in docker.helper("/srv/appdata", "true", node="frodo")
+    assert "shared/debian:slim" in docker.helper("/srv/appdata", "true", node="unknown")
+
+    docker.set_helper_images(default="global/debian:slim", override="env/debian:slim")
+    assert "env/debian:slim" in docker.helper("/srv/appdata", "true", node="samwise")

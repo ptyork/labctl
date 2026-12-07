@@ -6,19 +6,26 @@ from pathlib import Path
 import click
 import pytest
 
+from labctl import docker
 from labctl.cli import menu
 from labctl.cli.common import load_settings
 from labctl.envfile import preview_env
 from labctl.settings import (
+    HELPER_IMAGE_ENV,
     LAB_CONFIG_ENV,
     SETTINGS,
     LabConfigUnset,
+    NodeConfig,
     Secrets,
     Settings,
     SettingsError,
     check_value,
+    node_configs,
     read_config,
+    read_node_config,
+    ssh_user_problem,
     write_config,
+    write_node_config,
 )
 
 
@@ -35,6 +42,7 @@ def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("LABCTL_CONFIG_FILE", str(path))
     monkeypatch.delenv("LABCTL_DOCKER", raising=False)
     monkeypatch.delenv(LAB_CONFIG_ENV, raising=False)
+    monkeypatch.delenv(HELPER_IMAGE_ENV, raising=False)
     return path
 
 
@@ -158,3 +166,97 @@ def test_preview_env_merges_shared_then_node_and_expands(tmp_path: Path) -> None
         "DEPLOY_DIR": "/data",
     }
     assert preview_env(tmp_path, "nowhere") == {"TZ": "UTC", "APPDATA_DIR": "/srv"}
+
+
+def test_node_toml_reads_and_merges_shared_defaults(tmp_path: Path) -> None:
+    (tmp_path / "samwise").mkdir()
+    (tmp_path / "frodo").mkdir()
+    (tmp_path / "bilbo").mkdir()
+    (tmp_path / "samwise/node.toml").write_text('ssh_user = "root"\n')
+    assert node_configs(tmp_path, ["samwise", "frodo", "bilbo"]) == {
+        "samwise": NodeConfig(ssh_user="root"),
+        "frodo": NodeConfig(),
+        "bilbo": NodeConfig(),
+    }
+
+    (tmp_path / "_shared").mkdir()
+    (tmp_path / "_shared/node.toml").write_text(
+        'ssh_user = "admin"\nhelper_image = "registry.lan/debian:slim"\n'
+    )
+    (tmp_path / "bilbo/node.toml").write_text('ssh_user = ""\nhelper_image = ""\n')
+    assert node_configs(tmp_path, ["samwise", "frodo", "bilbo"]) == {
+        "samwise": NodeConfig(ssh_user="root", helper_image="registry.lan/debian:slim"),
+        "frodo": NodeConfig(ssh_user="admin", helper_image="registry.lan/debian:slim"),
+        "bilbo": NodeConfig(ssh_user="", helper_image=""),
+    }
+
+
+def test_node_toml_round_trip_and_cleanup(tmp_path: Path) -> None:
+    write_node_config(
+        tmp_path, "samwise", NodeConfig(ssh_user="root", helper_image="mirror/debian:slim")
+    )
+    assert read_node_config(tmp_path, "samwise") == NodeConfig(
+        ssh_user="root", helper_image="mirror/debian:slim"
+    )
+    write_node_config(tmp_path, "samwise", NodeConfig())
+    assert not (tmp_path / "samwise/node.toml").exists()
+
+
+@pytest.mark.parametrize("user", ["-oProxyCommand=x", "a b", "root;id", "x@y"])
+def test_node_toml_ssh_user_validation(tmp_path: Path, user: str) -> None:
+    (tmp_path / "samwise").mkdir()
+    (tmp_path / "samwise/node.toml").write_text(f'ssh_user = "{user}"\n')
+    with pytest.raises(SettingsError, match="samwise: ssh_user"):
+        read_node_config(tmp_path, "samwise")
+    assert ssh_user_problem("truenas_admin") == "" and ssh_user_problem("svc.lab-1") == ""
+
+
+def test_node_toml_rejects_unknown_keys_and_bad_values(tmp_path: Path) -> None:
+    (tmp_path / "samwise").mkdir()
+    (tmp_path / "samwise/node.toml").write_text('bogus = "1"\n')
+    with pytest.raises(SettingsError, match="unknown key"):
+        read_node_config(tmp_path, "samwise")
+
+    (tmp_path / "samwise/node.toml").write_text("ssh_user = 123\n")
+    with pytest.raises(SettingsError, match="must be a string"):
+        read_node_config(tmp_path, "samwise")
+
+    (tmp_path / "samwise/node.toml").write_text('helper_image = "bad image"\n')
+    with pytest.raises(SettingsError, match="helper_image"):
+        read_node_config(tmp_path, "samwise")
+
+
+def test_helper_image_precedence(
+    tmp_path: Path, config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = lab_config(tmp_path / "root")
+    for node in ("frodo", "samwise", "bilbo"):
+        (root / "nodes" / node).mkdir(parents=True)
+        (root / "nodes" / node / "docker-compose.yml").write_text("services: {}\n")
+    write_config(config, {"lab_config": str(root), "helper_image": "cfg/debian:slim"})
+    (root / "nodes/_shared").mkdir()
+    (root / "nodes/_shared/node.toml").write_text('helper_image = "shared/debian:slim"\n')
+    (root / "nodes/samwise/node.toml").write_text('helper_image = "node/debian:slim"\n')
+    (root / "nodes/bilbo/node.toml").write_text('helper_image = ""\n')
+
+    load_settings()
+    assert docker.helper_image("samwise") == "node/debian:slim"
+    assert docker.helper_image("frodo") == "shared/debian:slim"
+    assert docker.helper_image("bilbo") == "cfg/debian:slim"  # cleared shared -> labctl.toml
+
+    monkeypatch.setenv(HELPER_IMAGE_ENV, "env/debian:slim")
+    load_settings()
+    assert docker.helper_image("samwise") == "env/debian:slim"
+    assert docker.helper_image("frodo") == "env/debian:slim"
+
+    monkeypatch.setenv(HELPER_IMAGE_ENV, "-bad")
+    with pytest.raises(SettingsError, match=HELPER_IMAGE_ENV):
+        Settings.load()
+
+
+def test_check_value_helper_image() -> None:
+    setting = SETTINGS["helper_image"]
+    assert check_value(setting, "") is None  # optional: clears back to default
+    assert check_value(setting, "registry.lan/debian:bookworm-slim@sha256:abc") is None
+    assert check_value(setting, "has space") is not None
+    assert check_value(setting, "--privileged") is not None

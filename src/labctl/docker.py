@@ -190,11 +190,47 @@ HELPER = (
     "debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3"
 )
 
+# Configured helper image for this run (override: $LABCTL_HELPER_IMAGE; per-node/shared: node.toml;
+# default: labctl.toml). Unset values fall back to HELPER.
+_helper_default: str = ""
+_helper_shared: str = ""
+_helper_override: str = ""
+_node_helpers: dict[str, str] = {}
+
+
+def set_helper_images(
+    default: str = "",
+    nodes: Mapping[str, str] | None = None,
+    *,
+    shared: str = "",
+    override: str = "",
+) -> None:
+    """Configure the helper container image(s) for this run."""
+    global _helper_default, _helper_shared, _helper_override
+    _helper_default = default
+    _helper_shared = shared
+    _helper_override = override
+    _node_helpers.clear()
+    if nodes is not None:
+        _node_helpers.update(nodes)
+
+
+def helper_image(node: str = "") -> str:
+    """Helper image for ``node``: env override, else node.toml, else labctl.toml, else HELPER."""
+    if _helper_override:
+        return _helper_override
+    if node and node in _node_helpers:
+        return _node_helpers[node] or _helper_default or HELPER
+    return _helper_shared or _helper_default or HELPER
+
+
 # Ownership and attributes kept on both ends of a copy.
 _TAR = ["--numeric-owner", "--xattrs", "--acls", "--sparse"]
 
 
-def helper(spec: str, script: str, *args: str, read_only: bool = False) -> list[str]:
+def helper(
+    spec: str, script: str, *args: str, read_only: bool = False, node: str = ""
+) -> list[str]:
     """
     A script in the helper container (as root).
 
@@ -207,26 +243,30 @@ def helper(spec: str, script: str, *args: str, read_only: bool = False) -> list[
             Its positional arguments.
         read_only (bool):
             Mount it read-only (default: False).
+        node (str):
+            Node name for per-node helper image lookup (default: "").
 
     Returns:
         list[str]:
             The command.
     """
     mount = f"{spec}:/x{':ro' if read_only else ''}"
-    return ["docker", "run", "--rm", "-v", mount, HELPER, "sh", "-c", script, "sh", *args]
+    return [
+        "docker", "run", "--rm", "-v", mount, helper_image(node), "sh", "-c", script, "sh", *args,
+    ]  # fmt: skip
 
 
-def copy(source: str, target: str) -> list[str]:
+def copy(source: str, target: str, *, node: str = "") -> list[str]:
     """Copy the contents of ``source`` into ``target`` (each a host directory or a volume's
     name) on one node, as root, ownership kept."""
     tar = " ".join(_TAR)
     return [
-        "docker", "run", "--rm", "-v", f"{source}:/s:ro", "-v", f"{target}:/d", HELPER,
+        "docker", "run", "--rm", "-v", f"{source}:/s:ro", "-v", f"{target}:/d", helper_image(node),
         "bash", "-o", "pipefail", "-c", f"tar -C /s {tar} -cpf - . | tar -C /d {tar} -xpf -",
     ]  # fmt: skip
 
 
-def tar_out(spec: str, *paths: str) -> list[str]:
+def tar_out(spec: str, *paths: str, node: str = "") -> list[str]:
     """
     Write a tar of data to stdout, in the helper (the sending end of a relay).
 
@@ -235,6 +275,8 @@ def tar_out(spec: str, *paths: str) -> list[str]:
             What is read, mounted read-only: a host directory, or a volume's name.
         *paths (str):
             The paths under it to take (default: everything in it).
+        node (str):
+            Node name for per-node helper image lookup (default: "").
 
     Returns:
         list[str]:
@@ -242,12 +284,12 @@ def tar_out(spec: str, *paths: str) -> list[str]:
     """
     names = ["--", *paths] if paths else ["."]
     return [
-        "docker", "run", "--rm", "-v", f"{spec}:/src:ro", HELPER,
+        "docker", "run", "--rm", "-v", f"{spec}:/src:ro", helper_image(node),
         "tar", "-C", "/src", *_TAR, "-cpf", "-", *names,
     ]  # fmt: skip
 
 
-def tar_in(spec: str, folder: str = "") -> list[str]:
+def tar_in(spec: str, folder: str = "", *, node: str = "") -> list[str]:
     """
     Extract a tar from stdin, in the helper (the receiving end of a relay).
 
@@ -256,12 +298,14 @@ def tar_in(spec: str, folder: str = "") -> list[str]:
             Where it goes: a host directory, or a volume's name.
         folder (str):
             A folder under it to extract into, made if needed (default: ``spec`` itself).
+        node (str):
+            Node name for per-node helper image lookup (default: "").
 
     Returns:
         list[str]:
             The command.
     """
-    run = ["docker", "run", "--rm", "-i", "-v", f"{spec}:/dst", HELPER]
+    run = ["docker", "run", "--rm", "-i", "-v", f"{spec}:/dst", helper_image(node)]
     if not folder:
         return [*run, "tar", "-C", "/dst", *_TAR, "-xpf", "-"]
     extract = 'mkdir -p "/dst/$1" && tar -C "/dst/$1" ' + " ".join(_TAR) + " -xpf -"

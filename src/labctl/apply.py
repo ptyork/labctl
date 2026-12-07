@@ -540,9 +540,9 @@ class Executor:
         if keys:
             relay(
                 source.remote,
-                docker.tar_out(src_root, *keys),
+                docker.tar_out(src_root, *keys, node=source.name),
                 target.remote,
-                docker.tar_in(dst_root, staging),
+                docker.tar_in(dst_root, staging, node=target.name),
             )
             sent = source.checksums(src_root, keys)
             received = target.checksums(f"{dst_root}/{staging}", keys)
@@ -567,13 +567,13 @@ class Executor:
                     target, dst_root, new_key, compose_labels(dst.desired.state, new_key), undo, dst
                 )
                 dest = volume_name(new_key)
-                write = docker.tar_in(dest)
+                write = docker.tar_in(dest, node=target.name)
             else:
                 name = archive_name(key)
                 dest = f"{dst_root}/{staging}/{name}"
-                write = docker.tar_in(dst_root, f"{staging}/{name}")
+                write = docker.tar_in(dst_root, f"{staging}/{name}", node=target.name)
                 staged.append((name, new_key))
-            relay(source.remote, docker.tar_out(spec), target.remote, write)
+            relay(source.remote, docker.tar_out(spec, node=source.name), target.remote, write)
             sent = source.sums(spec)
             if sent != target.sums(dest):
                 raise ApplyError(
@@ -725,7 +725,12 @@ class Executor:
             if op.source == op.node:
                 target.copy(archived, spec)
             else:
-                relay(source.remote, docker.tar_out(archived), target.remote, docker.tar_in(spec))
+                relay(
+                    source.remote,
+                    docker.tar_out(archived, node=source.name),
+                    target.remote,
+                    docker.tar_in(spec, node=target.name),
+                )
             sent = source.sums(archived)
             if sent != target.sums(spec):
                 raise ApplyError(f"restore {label}: the copy of {entry} differs from the archive")

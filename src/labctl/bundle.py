@@ -4,7 +4,7 @@ stacks in any folder of compose files (a bundle, or a node's DEPLOY_DIR).
 The bundle is laid out exactly as it will be in the node's DEPLOY_DIR:
 
     <bundle>/...      <- everything in the lab config, verbatim (except nodes/ and dotfiles)
-    <bundle>/...      <- everything in nodes/<node>/, verbatim (except node.env and dotfiles)
+    <bundle>/...      <- everything in nodes/<node>/ (except node.env, node.toml, and dotfiles)
     <bundle>/.env     <- compiled env
 
 nodes/ is the only convention. Stacks are found, not declared: each top-level yml that compose can
@@ -44,7 +44,7 @@ from labctl.envfile import (
 )
 from labctl.hostip import host_ip
 from labctl.remote import Remote, RemoteError, Result, execute, node_remote
-from labctl.settings import Secrets, Settings
+from labctl.settings import NODE_CONFIG, Secrets, Settings
 from labctl.state import Dirs, NodeState, Stack
 
 # Variables labctl itself needs, whether or not a compose file references them.
@@ -554,8 +554,8 @@ def compose_variables(location: Location, *files: str) -> list[str]:
 
 
 def _build_bundle(lab_config: Path, node_dir: Path, bundle: Path) -> list[str]:
-    """Copy the lab config (except nodes/) and the node folder (except node.env) into the bundle,
-    dotfiles skipped. Returns the node folder's top-level names."""
+    """Copy the lab config (except nodes/) and the node folder (except node.env and node.toml)
+    into the bundle, dotfiles skipped. Returns the node folder's top-level names."""
     bundle.mkdir(parents=True)
     bundle.chmod(0o700)
     sources = {
@@ -565,7 +565,7 @@ def _build_bundle(lab_config: Path, node_dir: Path, bundle: Path) -> list[str]:
     }
     node_names = []
     for entry in sorted(node_dir.iterdir()):
-        if entry.name == NODE_ENV or entry.name.startswith("."):
+        if entry.name in (NODE_ENV, NODE_CONFIG) or entry.name.startswith("."):
             continue
         if entry.name in sources:
             raise ComposeError(

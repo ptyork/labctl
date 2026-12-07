@@ -1,9 +1,9 @@
 """Running commands locally or on nodes over the system ssh.
 
 Each node's ssh alias is its node name; port, keys and so on come from ~/.ssh/config. The user
-does too, unless the lab config gives the node one (SSH_USER in its env: ``set_ssh_users``), which
-wins (``ssh -l``). Where OpenSSH supports it (not native Windows), connections are shared: the
-first call to a node opens a master connection and later calls reuse it.
+does too, unless the lab config gives the node one (``ssh_user`` in ``node.toml``, via
+``set_ssh_users``), which wins (``ssh -l``). Where OpenSSH supports it (not native Windows),
+connections are shared: the first call to a node opens a master connection and later calls reuse it.
 
 Every call runs in batch mode: nothing ever prompts. A node whose batch login is refused (it wants
 a password or 2FA, or the key has a passphrase and no agent holds it) gets, in a terminal, its
@@ -262,7 +262,7 @@ def _log_failure(where: str, code: int, stderr: str) -> None:
         logger.debug("%s: exit %d: %s", where, code, stderr.strip())
 
 
-# The ssh user of each node that the lab config gives one (SSH_USER); others use ~/.ssh/config's.
+# The ssh user of each node from node.toml (ssh_user); others use ~/.ssh/config's.
 _ssh_users: dict[str, str] = {}
 
 

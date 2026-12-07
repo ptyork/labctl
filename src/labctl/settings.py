@@ -25,12 +25,17 @@ import os
 import re
 import tempfile
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from labctl.docker import HELPER as DEFAULT_HELPER
+
 _SECRETS = "secrets.toml"
+NODE_CONFIG = "node.toml"  # in nodes/<node>/ (and optional nodes/_shared/): labctl-only node config
+_NODE_CONFIG_KEYS = frozenset({"ssh_user", "helper_image"})
+_USER_NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*")
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 _TOML_ESCAPES = {
     "\\": "\\\\",
@@ -42,6 +47,7 @@ _TOML_ESCAPES = {
     "\r": "\\r",
 }
 LAB_CONFIG_ENV = "LABCTL_LAB_CONFIG"
+HELPER_IMAGE_ENV = "LABCTL_HELPER_IMAGE"
 
 
 class SettingsError(Exception):
@@ -50,6 +56,24 @@ class SettingsError(Exception):
 
 class LabConfigUnset(SettingsError):
     """Neither $LABCTL_LAB_CONFIG nor labctl.toml gives a usable lab config."""
+
+
+def ssh_user_problem(user: str) -> str:
+    """Why ``user`` cannot be an ssh user name ("" when it can)."""
+    if _USER_NAME.fullmatch(user):
+        return ""
+    return f"'{user}' is not a user name"
+
+
+def helper_image_problem(image: str) -> str:
+    """Why ``image`` cannot be a container image reference ("" when it can)."""
+    if (
+        not image
+        or image.startswith("-")
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in image)
+    ):
+        return f"'{image}' is not an image reference"
+    return ""
 
 
 @dataclass(frozen=True)
@@ -62,6 +86,8 @@ class Setting:
     is_dir: bool = False
     needs: str = ""  # a folder the directory must have
     git_root: bool = False  # the directory must be the root of a git repository
+    required: bool = True
+    is_image: bool = False
 
 
 SETTINGS: dict[str, Setting] = {
@@ -74,6 +100,13 @@ SETTINGS: dict[str, Setting] = {
             is_dir=True,
             needs="nodes",
             git_root=True,
+        ),
+        Setting(
+            "helper_image",
+            "Helper container image for node file/volume work (GNU tar + coreutils + bash)",
+            DEFAULT_HELPER,
+            required=False,
+            is_image=True,
         ),
     )
 }
@@ -110,8 +143,11 @@ def write_config(path: Path, values: Mapping[str, str]) -> None:
 
 def check_value(setting: Setting, value: str) -> str | None:
     """Error message for an unusable value, or None."""
-    if not value.strip():
-        return "A value is required"
+    stripped = value.strip()
+    if not stripped:
+        return "A value is required" if setting.required else None
+    if setting.is_image:
+        return helper_image_problem(stripped) or None
     if setting.is_dir and not Path(value).expanduser().is_dir():
         return f"Not a directory: {value}"
     if setting.needs and not (Path(value).expanduser() / setting.needs).is_dir():
@@ -119,6 +155,96 @@ def check_value(setting: Setting, value: str) -> str | None:
     if setting.git_root and not (Path(value).expanduser() / ".git").exists():
         return f"Not the root of a git repository: {value}"
     return None
+
+
+@dataclass(frozen=True)
+class NodeConfig:
+    """Per-node labctl configuration from nodes/<node>/node.toml (and nodes/_shared/node.toml)."""
+
+    ssh_user: str = ""
+    helper_image: str = ""
+
+
+def node_config_file(nodes_dir: Path, node: str) -> Path:
+    return nodes_dir / node / NODE_CONFIG
+
+
+def _read_node_toml(path: Path, label: str) -> dict[str, str]:
+    if not path.is_file():
+        return {}
+    try:
+        data = _read_toml(path)
+    except tomllib.TOMLDecodeError as exc:
+        raise SettingsError(f"{label}: {path.name}: {exc}") from exc
+    unknown = sorted(set(data) - _NODE_CONFIG_KEYS)
+    if unknown:
+        raise SettingsError(
+            f"{label}: {path.name}: unknown key(s): {', '.join(unknown)} "
+            f"(supported: {', '.join(sorted(_NODE_CONFIG_KEYS))})"
+        )
+    result: dict[str, str] = {}
+    for key, value in data.items():
+        if not isinstance(value, str):
+            raise SettingsError(f"{label}: {path.name}: {key} must be a string")
+        cleaned = value.strip()
+        if key == "ssh_user" and cleaned:
+            problem = ssh_user_problem(cleaned)
+            if problem:
+                raise SettingsError(f"{label}: ssh_user: {problem}")
+        elif key == "helper_image" and cleaned:
+            problem = helper_image_problem(cleaned)
+            if problem:
+                raise SettingsError(f"{label}: helper_image: {problem}")
+        result[key] = cleaned
+    return result
+
+
+def read_shared_node_config(nodes_dir: Path) -> NodeConfig:
+    """Lab-wide node defaults from nodes/_shared/node.toml (empty when absent)."""
+    raw = _read_node_toml(node_config_file(nodes_dir, "_shared"), "_shared")
+    return NodeConfig(
+        ssh_user=raw.get("ssh_user", ""),
+        helper_image=raw.get("helper_image", ""),
+    )
+
+
+def read_node_config(nodes_dir: Path, node: str) -> NodeConfig:
+    """A node's labctl config: nodes/_shared/node.toml overridden by nodes/<node>/node.toml."""
+    merged = _read_node_toml(node_config_file(nodes_dir, "_shared"), "_shared")
+    merged.update(_read_node_toml(node_config_file(nodes_dir, node), node))
+    return NodeConfig(
+        ssh_user=merged.get("ssh_user", ""),
+        helper_image=merged.get("helper_image", ""),
+    )
+
+
+def write_node_config(nodes_dir: Path, node: str, config: NodeConfig) -> None:
+    """Write non-empty fields to nodes/<node>/node.toml (removes the file when all empty)."""
+    path = node_config_file(nodes_dir, node)
+    entries = [
+        (key, value)
+        for key, value in (("ssh_user", config.ssh_user), ("helper_image", config.helper_image))
+        if value
+    ]
+    if not entries:
+        if path.is_file():
+            path.unlink()
+        return
+    text = "\n".join(_toml_line(key, value) for key, value in entries) + "\n"
+    _atomic_write(path, text)
+
+
+def node_configs(nodes_dir: Path, nodes: Iterable[str]) -> dict[str, NodeConfig]:
+    """Read node.toml (with _shared/node.toml defaults) for each named node."""
+    shared = _read_node_toml(node_config_file(nodes_dir, "_shared"), "_shared")
+    configs: dict[str, NodeConfig] = {}
+    for node in nodes:
+        merged = {**shared, **_read_node_toml(node_config_file(nodes_dir, node), node)}
+        configs[node] = NodeConfig(
+            ssh_user=merged.get("ssh_user", ""),
+            helper_image=merged.get("helper_image", ""),
+        )
+    return configs
 
 
 @dataclass
@@ -179,8 +305,11 @@ def _write_tables(
         if values or tuple(parts) == ("global",):
             header = ".".join(_toml_key(part) for part in parts)
             lines += [f"[{header}]", *(_toml_line(k, v) for k, v in sorted(values.items())), ""]
+    _atomic_write(path, "\n".join(lines), mode=mode)
+
+
+def _atomic_write(path: Path, text: str, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = "\n".join(lines)
     tmp: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -225,6 +354,8 @@ class Settings:
     lab_config: Path
     config_dir: Path
     docker_cli: str = "docker"
+    helper_image: str = ""
+    helper_image_override: str = ""
 
     @property
     def secrets_file(self) -> Path:
@@ -241,6 +372,7 @@ class Settings:
     def load(cls) -> Settings:
         """The lab config from $LABCTL_LAB_CONFIG, else labctl.toml's lab_config."""
         path = config_file()
+        config = read_config(path)
         setting = SETTINGS["lab_config"]
         override = os.environ.get(LAB_CONFIG_ENV, "").strip()
         if override:
@@ -249,14 +381,30 @@ class Settings:
                 raise SettingsError(f"{LAB_CONFIG_ENV}: {problem}")
             raw = override
         else:
-            raw = read_config(path).get(setting.name, "").strip()
+            raw = config.get(setting.name, "").strip()
             if not raw:
                 raise LabConfigUnset(f"No lab config: {path} has no {setting.name}")
             problem = check_value(setting, raw)
             if problem:
                 raise LabConfigUnset(f"{setting.name} in {path}: {problem}")
+        helper_default = config.get("helper_image", "").strip()
+        if helper_default:
+            problem = helper_image_problem(helper_default)
+            if problem:
+                raise SettingsError(f"helper_image in {path}: {problem}")
+        helper_override = os.environ.get(HELPER_IMAGE_ENV, "").strip()
+        if helper_override:
+            problem = helper_image_problem(helper_override)
+            if problem:
+                raise SettingsError(f"{HELPER_IMAGE_ENV}: {problem}")
         docker_cli = os.environ.get("LABCTL_DOCKER") or "docker"
-        return cls(lab_config=Path(raw).expanduser(), config_dir=path.parent, docker_cli=docker_cli)
+        return cls(
+            lab_config=Path(raw).expanduser(),
+            config_dir=path.parent,
+            docker_cli=docker_cli,
+            helper_image=helper_default,
+            helper_image_override=helper_override,
+        )
 
 
 def node_names(nodes_dir: Path) -> list[str]:

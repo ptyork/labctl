@@ -10,7 +10,7 @@ from rich.markup import escape
 
 from labctl.cli import menu
 from labctl.console import console
-from labctl.envfile import EnvError, ssh_users
+from labctl.docker import set_helper_images
 from labctl.remote import set_ssh_users
 from labctl.settings import (
     LAB_CONFIG_ENV,
@@ -21,7 +21,9 @@ from labctl.settings import (
     SettingsError,
     check_value,
     config_file,
+    node_configs,
     read_config,
+    read_shared_node_config,
     write_config,
 )
 from labctl.state import ALL
@@ -76,7 +78,7 @@ def load_settings() -> Settings:
     """Settings for a command. With no usable lab config, a terminal is asked to choose one (and
     it is saved to labctl.toml); anywhere else that is an error."""
     try:
-        return _with_ssh_users(Settings.load())
+        return _apply_node_configs(Settings.load())
     except LabConfigUnset as exc:
         if not sys.stdin.isatty():
             raise click.ClickException(
@@ -95,21 +97,31 @@ def load_settings() -> Settings:
     except SettingsError as exc:
         raise click.ClickException(str(exc)) from exc
     try:
-        return _with_ssh_users(Settings.load())
+        return _apply_node_configs(Settings.load())
     except SettingsError as exc:
         raise click.ClickException(str(exc)) from exc
 
 
-def _with_ssh_users(settings: Settings) -> Settings:
-    """The nodes' ssh users (SSH_USER) set for this run; the settings, for chaining."""
+def _apply_node_configs(settings: Settings) -> Settings:
+    """Apply node.toml settings (ssh_user, helper_image) and controller defaults for this run."""
     try:
         nodes = settings.node_names()
     except SettingsError:
+        set_ssh_users({})
+        set_helper_images(default=settings.helper_image, override=settings.helper_image_override)
         return settings  # no nodes/: the command says so where it matters
     try:
-        set_ssh_users(ssh_users(settings.nodes_dir, nodes))
-    except EnvError as exc:
+        shared = read_shared_node_config(settings.nodes_dir)
+        configs = node_configs(settings.nodes_dir, nodes)
+    except SettingsError as exc:
         raise click.ClickException(str(exc)) from exc
+    set_ssh_users({node: cfg.ssh_user for node, cfg in configs.items() if cfg.ssh_user})
+    set_helper_images(
+        default=settings.helper_image,
+        nodes={node: cfg.helper_image for node, cfg in configs.items()},
+        shared=shared.helper_image,
+        override=settings.helper_image_override,
+    )
     return settings
 
 
@@ -127,9 +139,16 @@ def edit_setting(setting: Setting, current: str) -> str | None:
 def save_setting(setting: Setting, value: str) -> None:
     path = config_file()
     values = read_config(path)
-    values[setting.name] = value
+    cleaned = value.strip()
+    if cleaned:
+        values[setting.name] = cleaned
+    else:
+        values.pop(setting.name, None)
     write_config(path, values)
-    console.print(f"[green]✓[/] {setting.name} = {escape(value)}, saved to {path}")
+    if cleaned:
+        console.print(f"[green]✓[/] {setting.name} = {escape(cleaned)}, saved to {path}")
+    else:
+        console.print(f"[green]✓[/] {setting.name} reset to default in {path}")
 
 
 #############################################################################

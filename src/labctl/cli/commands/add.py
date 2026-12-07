@@ -29,10 +29,9 @@ from labctl.cli.render import render_checked
 from labctl.click import DebugOptions
 from labctl.compose import ComposeError
 from labctl.console import console
-from labctl.envfile import ssh_user_problem
 from labctl.remote import Remote, RemoteError, use_ssh_user
 from labctl.repo import Applied, ConfigRepo, RepoError
-from labctl.settings import Settings, SettingsError
+from labctl.settings import Settings, SettingsError, read_shared_node_config, ssh_user_problem
 from labctl.text import plural
 from labctl.validate import check_new_node
 
@@ -49,7 +48,7 @@ from labctl.validate import check_new_node
     "--ssh-user",
     metavar="USER",
     default="",
-    help="The ssh user (SSH_USER in node.env), when not ~/.ssh/config's.",
+    help="The ssh user (ssh_user in node.toml), when not ~/.ssh/config's.",
 )
 @click.option("--no-import", is_flag=True, help="Start the node empty, though it runs stacks.")
 @click.option(
@@ -70,7 +69,7 @@ def add_cmd(
     """Add a node to the lab config, taking in the stacks it already runs.
 
     NAME is the node's ssh host; --ssh-user logs in as USER instead of ~/.ssh/config's user, now
-    and for every later run (SSH_USER in node.env). A node the lab config had before (removed, or
+    and for every later run (ssh_user in node.toml). A node the lab config had before (removed, or
     retired) gets its folder back as its last apply had it (asked in a terminal; --no-restore adds
     it anew).
     Otherwise, in a terminal, asks for DEPLOY_DIR and APPDATA_DIR, offering what the node runs
@@ -103,7 +102,7 @@ def add_cmd(
             "where the stacks or the data go)"
         )
 
-    use_ssh_user(name, ssh_user)
+    use_ssh_user(name, ssh_user or read_shared_node_config(nodes_dir).ssh_user)
     try:
         host = _check_node(name)
         usable = host is not None and host.docker and bool(host.compose)
@@ -174,8 +173,8 @@ def _restore(
             return False
     if dirs_given:
         raise click.ClickException(
-            f"{path} comes back from {applied.tag}, with its own node.env (DEPLOY_DIR, "
-            "APPDATA_DIR, SSH_USER); pass --no-restore to add the node anew"
+            f"{path} comes back from {applied.tag}, with its own node.env and node.toml; "
+            "pass --no-restore to add the node anew"
         )
     try:
         repo.restore_path(applied.commit, path)

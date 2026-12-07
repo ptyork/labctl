@@ -464,8 +464,9 @@ def test_ssh_user_is_used_and_written(lab: Path, monkeypatch: pytest.MonkeyPatch
     add("samwise", "--ssh-user", "root", *args)
     assert seen == ["root"]  # add's own read of the node logs in as root
     assert (lab / "nodes/samwise/node.env").read_text() == (
-        "DEPLOY_DIR=/mnt/zconfig/docker\nAPPDATA_DIR=/mnt/zconfig/appdata\nSSH_USER=root\n"
+        "DEPLOY_DIR=/mnt/zconfig/docker\nAPPDATA_DIR=/mnt/zconfig/appdata\n"
     )
+    assert (lab / "nodes/samwise/node.toml").read_text() == 'ssh_user = "root"\n'
 
 
 def test_ssh_user_must_be_a_user_name(lab: Path) -> None:
@@ -475,7 +476,6 @@ def test_ssh_user_must_be_a_user_name(lab: Path) -> None:
 
 
 def test_every_command_sets_the_nodes_ssh_users(lab: Path) -> None:
-    with (lab / "nodes/frodo/node.env").open("a") as out:
-        out.write("SSH_USER=root\n")
+    (lab / "nodes/frodo/node.toml").write_text('ssh_user = "root"\n')
     add("aragorn", "--deploy-dir", "/opt/docker", "--appdata-dir", "/opt/appdata")
     assert node_remote("frodo").user == "root" and node_remote("bilbo").user == ""

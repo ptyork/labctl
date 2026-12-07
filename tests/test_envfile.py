@@ -12,8 +12,6 @@ from labctl.envfile import (
     compile_env,
     parse_env,
     render_env,
-    ssh_user_problem,
-    ssh_users,
 )
 
 SHARED = {"TZ": "America/New_York", "OPENAI_API_KEY": "_SECRET_", "PUID": "1000"}
@@ -128,26 +126,3 @@ def test_secrets_round_trip(tmp_path: Path) -> None:
     assert loaded.get("cirdan", "A") == 'q"uote'
     assert loaded.get("cirdan", "B") == "b"
     assert loaded.get("frodo", "B") is None
-
-
-def test_ssh_users_from_node_env_or_shared(tmp_path: Path) -> None:
-    for path, text in {
-        "_shared/common.env": "TZ=UTC\n",
-        "samwise/node.env": "DEPLOY_DIR=/mnt/zconfig/docker\nSSH_USER=root\n",
-        "frodo/node.env": "DEPLOY_DIR=/zconfig/docker\n",
-        "bilbo/node.env": "SSH_USER=\n",
-    }.items():
-        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / path).write_text(text)
-    assert ssh_users(tmp_path, ["samwise", "frodo", "bilbo"]) == {"samwise": "root"}
-    (tmp_path / "_shared/ssh.env").write_text("SSH_USER=paul\n")  # lab-wide; node.env wins
-    assert ssh_users(tmp_path, ["samwise", "frodo"]) == {"samwise": "root", "frodo": "paul"}
-
-
-@pytest.mark.parametrize("user", ["-oProxyCommand=x", "a b", "root;id", "x@y"])
-def test_ssh_user_must_be_a_user_name(tmp_path: Path, user: str) -> None:
-    (tmp_path / "samwise").mkdir()
-    (tmp_path / "samwise/node.env").write_text(f"SSH_USER={user}\n")
-    with pytest.raises(EnvError, match="samwise: SSH_USER"):
-        ssh_users(tmp_path, ["samwise"])
-    assert ssh_user_problem("truenas_admin") == "" and ssh_user_problem("svc.lab-1") == ""

@@ -110,7 +110,7 @@ class Node:
 
     def helper(self, root: str, script: str, *args: str, read_only: bool = False) -> str:
         """A script in the helper container (as root), with ``root`` mounted at /x."""
-        return self.run(*docker.helper(root, script, *args, read_only=read_only))
+        return self.run(*docker.helper(root, script, *args, read_only=read_only, node=self.name))
 
     def move(self, now: str, new: str) -> Callable[[], object]:
         """
@@ -186,7 +186,7 @@ class Node:
 
     def copy(self, source: str, target: str) -> None:
         """Copy the contents of ``source`` into ``target`` (as root, ownership kept)."""
-        self.run(*docker.copy(source, target))
+        self.run(*docker.copy(source, target, node=self.name))
 
     def has_data(self, spec: str) -> bool:
         return self.helper(spec, '[ -n "$(ls -A /x)" ] && echo data || true').strip() == "data"

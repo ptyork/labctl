@@ -516,7 +516,9 @@ def _probe_as_root(remote: Remote, paths: Sequence[tuple[str, str]]) -> dict[str
             inside = "/x" if rel == "." else f"/x/{rel}"
             mapping[inside] = path
             args.append(f"{mode}:{inside}")
-        res = execute(docker.helper(root, _PROBE, *args, read_only=True), "/", remote)
+        res = execute(
+            docker.helper(root, _PROBE, *args, read_only=True, node=remote.host), "/", remote
+        )
     except RemoteError as exc:
         logger.debug("%s: root probe fallback failed: %s", remote.host, exc)
         return {}

@@ -38,12 +38,12 @@ from labctl.bundle import (
 from labctl.changes import SECRET_NAME
 from labctl.collect import compose_may_need, read_node
 from labctl.compose import ComposeError
-from labctl.envfile import SECRET, SSH_USER, node_env_file, parse_env, read_sources
+from labctl.envfile import SECRET, node_env_file, parse_env, read_sources
 from labctl.layout import HOME_POINTER
 from labctl.remote import MARK, Remote, node_remote, sections
 from labctl.repo import Applied, ConfigRepo
 from labctl.runtime import Container, parse_containers
-from labctl.settings import Secrets, Settings
+from labctl.settings import NodeConfig, Secrets, Settings, write_node_config
 from labctl.state import ALL, Stack
 
 DEPLOY, APPDATA = REQUIRED_VARS
@@ -518,7 +518,7 @@ def add_node(
             Given the imported .env keys that look like secrets, returns those to keep in
             secrets.toml; None keeps them all in node.env.
         ssh_user (str):
-            The node's ssh user, written to node.env as SSH_USER ("": none, ~/.ssh/config's).
+            The node's ssh user, written to node.toml as ssh_user ("": none, ~/.ssh/config's).
 
     Returns:
         Added:
@@ -564,12 +564,14 @@ def add_node(
             nodes_dir,
             others,
             name,
-            {DEPLOY: deploy_dir, APPDATA: appdata_dir, SSH_USER: ssh_user},
+            {DEPLOY: deploy_dir, APPDATA: appdata_dir},
             imported if stacks else None,
         )
+        if ssh_user:
+            write_node_config(nodes_dir, name, NodeConfig(ssh_user=ssh_user))
     shared, _ = read_sources(nodes_dir, name)
     known = {key: value for values in shared for key, value in values.items()}
-    lines = env_lines(env, known, secret, (*REQUIRED_VARS, SSH_USER) if ssh_user else REQUIRED_VARS)
+    lines = env_lines(env, known, secret, REQUIRED_VARS)
     if lines:
         with node_env_file(nodes_dir, name).open("a", encoding="utf-8") as out:
             out.write("\n" + "".join(f"{line}\n" for line in lines))

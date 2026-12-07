@@ -211,3 +211,18 @@ def test_compose_override_file_merges_after_base(repo: Settings, tmp_path: Path)
     }
     env = desired.service_config("docker/web")["environment"]
     assert env["MODE"] == "override" and env["EXTRA"] == "/srv/appdata"
+
+
+@needs_docker
+def test_node_toml_is_never_copied_into_bundle(repo: Settings, tmp_path: Path) -> None:
+    desired = resolve(
+        repo,
+        tmp_path,
+        {
+            "node.toml": 'ssh_user = "root"\nhelper_image = "mirror/debian:slim"\n',
+            "docker-compose.yml": "name: app\nservices:\n  web:\n    image: nginx\n",
+        },
+    )
+    assert "node.toml" not in desired.files
+    assert "node.env" not in desired.files
+    assert not (desired.bundle / "node.toml").exists()
