@@ -49,10 +49,10 @@ Every command explains itself: `labctl COMMAND --help`.
 ## Getting started
 
 ```bash
-labctl init ~/lab            # a new lab config, made labctl's lab_config
-labctl add bilbo             # bilbo is an ssh host; its running stacks are imported
-labctl plan bilbo            # what the first apply would do
-labctl apply bilbo
+labctl init ~/lab/config     # a new lab config, made labctl's lab_config
+labctl add node-a            # node-a is an ssh host; its running stacks are imported
+labctl plan node-a           # what the first apply would do
+labctl apply node-a
 ```
 
 The nodes need Docker with Compose v2, and an ssh user who may run `docker`. The workstation

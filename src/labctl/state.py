@@ -40,7 +40,7 @@ class Stack:
 @dataclass(frozen=True)
 class Volume:
     """A named volume holding node data, by its real Docker name (compose prefixes a stack's own
-    volumes with the project: key ``pgdata`` in ``homelab-frodo`` is ``homelab-frodo_pgdata``)."""
+    volumes with the project: key ``pgdata`` in ``lab-node-a`` is ``lab-node-a_pgdata``)."""
 
     name: str
     key: str  # the compose key in its stack
@@ -208,7 +208,7 @@ def service_stack(key: str) -> str:
 
 #############################################################################
 # A data key is a path relative to APPDATA_DIR ("plexms/config") or a named volume by its real
-# name ("volume:homelab-frodo_pgdata"). The path helpers also work on absolute paths.
+# name ("volume:lab-node-a_pgdata"). The path helpers also work on absolute paths.
 
 _VOLUME_PREFIX = "volume:"
 
@@ -238,7 +238,7 @@ def overlaps(a: str, b: str) -> bool:
 
 
 def key_label(key: str) -> str:
-    """A data key as the plan shows it: ``plex/`` or ``volume homelab-frodo_pgdata``."""
+    """A data key as the plan shows it: ``plex/`` or ``volume lab-node-a_pgdata``."""
     return f"volume {volume_name(key)}" if is_volume(key) else f"{key}/"
 
 

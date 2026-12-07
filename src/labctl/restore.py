@@ -7,7 +7,7 @@ That is what makes an archive restorable.
 
 When a stateful service is added to a node and the nodes read hold archived copies of its data,
 the newest copy is restored by default: the copies are matched by service and container path (the
-same identity as renames), so ``volume:homelab-frodo_db`` restores into ``homelab-bilbo_db`` and
+same identity as renames), so ``volume:lab-node-a_db`` restores into ``lab-node-b_db`` and
 ``plexms/`` into ``plex/``. In a terminal the plan asks; ``--fresh SERVICE`` starts empty and
 ``--restore SERVICE@STAMP`` picks a copy.
 

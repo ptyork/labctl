@@ -3,7 +3,7 @@
 labctl.toml names the folders that hold them, each under a short name:
 
     [scripts]
-    infra = "~/dev/homelab/infra/scripts"
+    infra = "~/lab/scripts"
 
 A script is an executable file in one of them (not hidden; a file without the exec bit, like a
 helper that is only sourced, is left out). It is named by its file name without the extension

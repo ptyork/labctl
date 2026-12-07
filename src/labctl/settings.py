@@ -3,10 +3,10 @@
 labctl.toml (or $LABCTL_CONFIG_FILE):
 
     [global]
-    lab_config = "/home/paul/dev/homelab/docker"
+    lab_config = "~/lab/config"
 
     [scripts]
-    infra = "/home/paul/dev/homelab/infra/scripts"
+    infra = "~/lab/scripts"
 
 lab_config is the lab config: the folder that describes the lab (nodes/ and what they run), the root
 of its own git repository. $LABCTL_LAB_CONFIG overrides it. With neither, a terminal is asked to

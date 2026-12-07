@@ -3,8 +3,8 @@
 In a terminal the lines update in place, and the running step says what it is doing or waiting
 for, and for how long:
 
-    bilbo  ✓ down docker  ✓ files  ✓ up homelab-bilbo: 5/5 running
-    frodo  ✓ down docker  ✓ files  … up homelab-frodo: 15/16 running, waiting for plex (0:24)
+    node-b  ✓ down docker  ✓ files  ✓ up lab-node-b: 5/5 running
+    node-a  ✓ down docker  ✓ files  … up lab-node-a: 15/16 running, waiting for plex (0:24)
 
 Elsewhere (no terminal, and in tests) each finished step is a line of its own. Notes (anything
 else apply has to say) are printed above the lines.

@@ -51,8 +51,8 @@ def split_links(desired: Mapping[str, Desired], nodes: Iterable[str] | None = No
 
     Returns:
         list[str]:
-            One line each: "frodo: transmission uses container gluetun (network_mode), which
-            the lab config runs on bilbo; both must be on one node".
+            One line each: "node-a: transmission uses container gluetun (network_mode), which
+            the lab config runs on node-b; both must be on one node".
     """
     where: dict[str, set[str]] = {}
     for node, bundle in desired.items():

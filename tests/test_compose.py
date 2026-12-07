@@ -9,47 +9,47 @@ import pytest
 from labctl.compose import ComposeError, canonical, reduce_config
 
 FIXTURES = Path(__file__).parent / "fixtures"
-CIRDAN_APPDATA = "/home/paul/docker/app_data"
+SAMPLE_APPDATA = "/srv/appdata"
 
 
 @pytest.fixture
-def cirdan_config() -> dict[str, Any]:
-    config: dict[str, Any] = json.loads((FIXTURES / "cirdan" / "config.json").read_text())
+def sample_config() -> dict[str, Any]:
+    config: dict[str, Any] = json.loads((FIXTURES / "sample" / "config.json").read_text())
     return config
 
 
-def test_reduce_cirdan(cirdan_config: dict[str, Any]) -> None:
-    state = reduce_config("cirdan", cirdan_config, CIRDAN_APPDATA)
-    assert state.node == "cirdan"
+def test_reduce_sample(sample_config: dict[str, Any]) -> None:
+    state = reduce_config("node-a", sample_config, SAMPLE_APPDATA)
+    assert state.node == "node-a"
     assert list(state.services) == [
-        "homelab-cirdan/dockerproxy",
-        "homelab-cirdan/dozzle-agent",
-        "homelab-cirdan/fileflows",
-        "homelab-cirdan/portainer-agent",
+        "lab-node-a/dockerproxy",
+        "lab-node-a/log-agent",
+        "lab-node-a/media-worker",
+        "lab-node-a/mgmt-agent",
     ]
 
-    fileflows = state.services["homelab-cirdan/fileflows"]
+    worker = state.services["lab-node-a/media-worker"]
     # logs, media and docker.sock are outside the managed root: node-local, not data.
-    assert fileflows.data_paths == ("fileflows/data",)
-    assert fileflows.stateful
+    assert worker.data_paths == ("media-worker/data",)
+    assert worker.stateful
 
-    for stateless in ("dockerproxy", "dozzle-agent", "portainer-agent"):
-        assert not state.services[f"homelab-cirdan/{stateless}"].stateful, stateless
+    for stateless in ("dockerproxy", "log-agent", "mgmt-agent"):
+        assert not state.services[f"lab-node-a/{stateless}"].stateful, stateless
 
 
-def test_fingerprint_changes_only_for_the_edited_service(cirdan_config: dict[str, Any]) -> None:
-    before = reduce_config("cirdan", cirdan_config, CIRDAN_APPDATA)
-    cirdan_config["services"]["fileflows"]["image"] = "revenz/fileflows:25.1"
-    after = reduce_config("cirdan", cirdan_config, CIRDAN_APPDATA)
+def test_fingerprint_changes_only_for_the_edited_service(sample_config: dict[str, Any]) -> None:
+    before = reduce_config("node-a", sample_config, SAMPLE_APPDATA)
+    sample_config["services"]["media-worker"]["image"] = "example/media-worker:2.0"
+    after = reduce_config("node-a", sample_config, SAMPLE_APPDATA)
 
     changed = [s for s in before.services if before.services[s] != after.services[s]]
-    assert changed == ["homelab-cirdan/fileflows"]
+    assert changed == ["lab-node-a/media-worker"]
 
 
-def test_fingerprint_ignores_key_order(cirdan_config: dict[str, Any]) -> None:
-    before = reduce_config("cirdan", cirdan_config, CIRDAN_APPDATA)
-    reordered = json.loads(json.dumps(cirdan_config), object_pairs_hook=lambda p: dict(reversed(p)))
-    assert reduce_config("cirdan", reordered, CIRDAN_APPDATA) == before
+def test_fingerprint_ignores_key_order(sample_config: dict[str, Any]) -> None:
+    before = reduce_config("node-a", sample_config, SAMPLE_APPDATA)
+    reordered = json.loads(json.dumps(sample_config), object_pairs_hook=lambda p: dict(reversed(p)))
+    assert reduce_config("node-a", reordered, SAMPLE_APPDATA) == before
 
 
 def test_named_volume_makes_a_service_stateful() -> None:
@@ -62,7 +62,7 @@ def test_named_volume_makes_a_service_stateful() -> None:
             }
         }
     }
-    db = reduce_config("cirdan", config, CIRDAN_APPDATA).services["db"]
+    db = reduce_config("cirdan", config, SAMPLE_APPDATA).services["db"]
     assert db.volumes == ("pgdata",)
     assert db.stateful
 
@@ -89,7 +89,7 @@ def test_volumes_by_real_name_and_kind() -> None:
             "disguised": {
                 "name": "homelab-frodo_disguised",
                 "driver": "local",
-                "driver_opts": {"type": "none", "o": "bind", "device": f"{CIRDAN_APPDATA}/app"},
+                "driver_opts": {"type": "none", "o": "bind", "device": f"{SAMPLE_APPDATA}/app"},
             },
             "outside": {
                 "name": "homelab-frodo_outside",
@@ -101,7 +101,7 @@ def test_volumes_by_real_name_and_kind() -> None:
             },
         },
     }
-    state = reduce_config("frodo", config, CIRDAN_APPDATA)
+    state = reduce_config("frodo", config, SAMPLE_APPDATA)
     app = state.services["homelab-frodo/app"]
     assert app.volumes == ("homelab-frodo_data", "shared-data")
     assert app.data_paths == ("app",)  # the bind in disguise, under APPDATA_DIR
@@ -119,22 +119,22 @@ def test_volumes_by_real_name_and_kind() -> None:
 
 
 def test_mounting_appdata_dir_itself_is_rejected() -> None:
-    config = {"services": {"x": {"volumes": [{"type": "bind", "source": CIRDAN_APPDATA}]}}}
+    config = {"services": {"x": {"volumes": [{"type": "bind", "source": SAMPLE_APPDATA}]}}}
     with pytest.raises(ComposeError, match="mounts APPDATA_DIR .* itself"):
-        reduce_config("cirdan", config, CIRDAN_APPDATA)
+        reduce_config("cirdan", config, SAMPLE_APPDATA)
 
 
 def test_the_labctl_folder_is_reserved() -> None:
-    source = f"{CIRDAN_APPDATA}/.labctl/archive/plexms-20260101"
+    source = f"{SAMPLE_APPDATA}/.labctl/archive/plexms-20260101"
     config = {"services": {"x": {"volumes": [{"type": "bind", "source": source}]}}}
     with pytest.raises(ComposeError, match="is labctl's"):
-        reduce_config("cirdan", config, CIRDAN_APPDATA)
+        reduce_config("cirdan", config, SAMPLE_APPDATA)
 
 
 def test_a_folder_called_archive_is_ordinary_data() -> None:
-    source = f"{CIRDAN_APPDATA}/archive/photos"
+    source = f"{SAMPLE_APPDATA}/archive/photos"
     config = {"services": {"x": {"volumes": [{"type": "bind", "source": source}]}}}
-    reduce_config("cirdan", config, CIRDAN_APPDATA)
+    reduce_config("cirdan", config, SAMPLE_APPDATA)
 
 
 def test_networks_by_real_name_with_their_services() -> None:
@@ -150,7 +150,7 @@ def test_networks_by_real_name_with_their_services() -> None:
             "default": {"name": "homelab-bilbo_default"},
         },
     }
-    state = reduce_config("bilbo", config, CIRDAN_APPDATA)
+    state = reduce_config("bilbo", config, SAMPLE_APPDATA)
     proxy, default = state.networks["reverse_proxy"], state.networks["homelab-bilbo_default"]
     assert (proxy.key, proxy.stack, proxy.services) == ("reverse_proxy", "homelab-bilbo", ("npm",))
     assert proxy.config == '{"driver":"bridge","ipam":{}}'  # the name is the key it is found by
@@ -182,7 +182,7 @@ def test_external_network_does_not_overwrite_owned_network() -> None:
             },
         },
     )
-    state = reduce_stacks("bilbo", [proxy, web], CIRDAN_APPDATA)
+    state = reduce_stacks("bilbo", [proxy, web], SAMPLE_APPDATA)
     net = state.networks["reverse_proxy"]
     assert net.stack == "proxy" and '"driver":"bridge"' in net.config
 
@@ -211,7 +211,7 @@ def test_tmpfs_volume_is_ignored_and_custom_drivers_include_identifier() -> None
             },
         },
     }
-    state = reduce_config("frodo", config, CIRDAN_APPDATA)
+    state = reduce_config("frodo", config, SAMPLE_APPDATA)
     plex = state.services["app/plex"]
     assert plex.volumes == () and not plex.stateful
     assert plex.remote == (("app_cloud", "driver rclone (gdrive:media)"),)
@@ -238,19 +238,19 @@ def test_configs_secrets_and_build_files_change_service_fingerprint() -> None:
         "web/Dockerfile": "ccc",
         "web/app.py": "ddd",
     }
-    s0 = reduce_config("a", cfg, CIRDAN_APPDATA, deploy_dir="/srv/docker", files=base_files)
+    s0 = reduce_config("a", cfg, SAMPLE_APPDATA, deploy_dir="/srv/docker", files=base_files)
     s_cfg = reduce_config(
         "a",
         cfg,
-        CIRDAN_APPDATA,
+        SAMPLE_APPDATA,
         deploy_dir="/srv/docker",
         files={**base_files, "conf/nginx.conf": "x"},
     )
     s_sec = reduce_config(
-        "a", cfg, CIRDAN_APPDATA, deploy_dir="/srv/docker", files={**base_files, "sec/key.txt": "x"}
+        "a", cfg, SAMPLE_APPDATA, deploy_dir="/srv/docker", files={**base_files, "sec/key.txt": "x"}
     )
     s_build = reduce_config(
-        "a", cfg, CIRDAN_APPDATA, deploy_dir="/srv/docker", files={**base_files, "web/app.py": "x"}
+        "a", cfg, SAMPLE_APPDATA, deploy_dir="/srv/docker", files={**base_files, "web/app.py": "x"}
     )
     for changed in (s_cfg, s_sec, s_build):
         assert changed.services["app/web"].fingerprint != s0.services["app/web"].fingerprint

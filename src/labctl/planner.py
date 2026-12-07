@@ -373,8 +373,8 @@ def _unlinked_duplicates(
 ) -> list[NotMigrated]:
     """
     Second instances whose data is named differently on each node, so no data group links them:
-    above all named volumes (their names carry the stack's project, `homelab-frodo_db` and
-    `homelab-bilbo_db`). Matched by service and container path, as renames are.
+    above all named volumes (their names carry the stack's project, `lab-node-a_db` and
+    `lab-node-b_db`). Matched by service and container path, as renames are.
 
     Args:
         want (Mapping[str, Mapping[str, Service]]):

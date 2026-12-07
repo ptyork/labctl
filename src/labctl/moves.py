@@ -4,14 +4,14 @@ Pure functions, like the planner. A move is detected by comparing what was appli
 repo wants on the *same node*:
 
 - Roots: the recorded DEPLOY_DIR / APPDATA_DIR against the desired values. Either may sit inside
-  the other (cirdan keeps APPDATA_DIR inside DEPLOY_DIR), so the moves are ordered so that no move
+  the other (a node may keep APPDATA_DIR inside DEPLOY_DIR), so the moves are ordered so none
   carries away a directory an earlier one already put in place.
 - Data: a service whose mount at the same container path now points at a different directory
   under APPDATA_DIR (``/config``: ``plexms`` -> ``plex``). The container path is the identity; a
   service that changes both is just new data.
 - Data renamed while the service changes node: no move on the source; the migrate carries the
   mapping instead (``MovePlan.aliases``) and copies from the old name.
-- Named volumes take part by their real names (``volume:homelab-frodo_pgdata``). A stack's own
+- Named volumes take part by their real names (``volume:lab-node-a_pgdata``). A stack's own
   volumes carry its project name, so a service moving to another stack (or node) mounts another
   volume at the same container path: a rename. With a volume on either side a rename is a copy
   (kind VOLUME), the old side archived after it.

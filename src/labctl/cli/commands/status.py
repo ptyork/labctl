@@ -13,7 +13,7 @@ from rich.panel import Panel
 from labctl import __version__
 from labctl.click import DebugOptions
 from labctl.console import console
-from labctl.envfile import HOST_IP, preview_env
+from labctl.envfile import HOST_IP, parse_env, preview_env
 from labctl.hostip import node_address
 from labctl.repo import ConfigRepo, RepoError
 from labctl.settings import Settings, SettingsError, config_file
@@ -47,7 +47,7 @@ def status_cmd(**kwargs: Any) -> None:
     console.print(
         Panel(
             table,
-            title="labctl status",
+            title="Properties",
             border_style="cyan",
         )
     )
@@ -63,6 +63,12 @@ def status_cmd(**kwargs: Any) -> None:
         repo: ConfigRepo | None = ConfigRepo.open(settings.lab_config)
     except RepoError:
         repo = None
+    shared_env = {
+        key: value
+        for path in sorted((settings.nodes_dir / "_shared").glob("*.env"))
+        for key, value in parse_env(path.read_text(encoding="utf-8")).items()
+    }
+    host_ip_vars = sorted(key for key, value in shared_env.items() if value == HOST_IP)
     node_rows = []
     notes = []
     for node in nodes:
@@ -77,12 +83,13 @@ def status_cmd(**kwargs: Any) -> None:
                 _last_applied(repo, node),
             ]
         )
-        server_ip = values.get("SERVER_IP")
-        if ip and server_ip and server_ip not in (ip, HOST_IP):
-            notes.append(
-                f"[yellow]![/] {node}: SERVER_IP in node.env is {escape(server_ip)}, but "
-                f"{escape(host)} resolves to {ip}"
-            )
+        for var in host_ip_vars:
+            override = values.get(var)
+            if ip and override and override not in (ip, HOST_IP):
+                notes.append(
+                    f"[yellow]![/] {node}: {escape(var)} in node.env is {escape(override)}, but "
+                    f"{escape(host)} resolves to {ip}"
+                )
     console.print(
         Panel(
             get_table(
@@ -92,7 +99,7 @@ def status_cmd(**kwargs: Any) -> None:
                 col_defs=["", "", "", *[""] * len(_NODE_VARS), ""],
                 table_width=width,
             ),
-            title="Nodes (paths from node.env; missing values are asked for by plan)",
+            title="Nodes",
             border_style="green",
         )
     )

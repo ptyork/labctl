@@ -646,7 +646,7 @@ def _usual(nodes_dir: Path, nodes: Sequence[str], var: str) -> str:
 
 
 def _project_prefix(nodes_dir: Path, nodes: Sequence[str]) -> str:
-    """What the other nodes put before their name in their project name (homelab-), if they
+    """What the other nodes put before their name in their project name (e.g. ``lab-``), if they
     agree on it."""
     prefixes = set()
     for node in nodes:

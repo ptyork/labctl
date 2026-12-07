@@ -22,7 +22,8 @@ from labctl.runtime import UNAVAILABLE, Port
 from labctl.settings import LAB_CONFIG_ENV, Secrets, Settings, SettingsError
 
 FILES = {
-    "nodes/cirdan/node.env": "DEPLOY_DIR=/srv/docker\nSERVER_IP=10.0.0.9\n",
+    "nodes/_shared/common.env": "NODE_IP=_HOST_IP_\n",
+    "nodes/cirdan/node.env": "DEPLOY_DIR=/srv/docker\nNODE_IP=10.0.0.9\n",
     "nodes/cirdan/stack.yml": "services: {}\n",
     "nodes/frodo/stack.yml": "services: {}\n",
     "nodes/frodo/node.env": "DEPLOY_DIR=/zconfig/docker\nAPPDATA_DIR=/zconfig/appdata\n",
@@ -105,7 +106,7 @@ def test_status_shows_each_node_and_how_far_behind_it_is(
     assert "never" in rows["cirdan"]
     assert "does not resolve" in rows["frodo"] and "/zconfig/appdata" in rows["frodo"]
     assert "20261101-090000" in rows["frodo"] and "1 behind" in rows["frodo"]
-    assert "! cirdan: SERVER_IP in node.env is 10.0.0.9, but cirdan.lan resolves to 10.0.0.5" in (
+    assert "! cirdan: NODE_IP in node.env is 10.0.0.9, but cirdan.lan resolves to 10.0.0.5" in (
         result.output
     )
 
