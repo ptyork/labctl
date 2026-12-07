@@ -226,3 +226,28 @@ def test_node_toml_is_never_copied_into_bundle(repo: Settings, tmp_path: Path) -
     assert "node.toml" not in desired.files
     assert "node.env" not in desired.files
     assert not (desired.bundle / "node.toml").exists()
+
+
+@needs_docker
+def test_builtin_node_name_and_host_ip_resolve_without_node_env_entries(
+    repo: Settings, tmp_path: Path
+) -> None:
+    desired = resolve(
+        repo,
+        tmp_path,
+        {
+            "docker-compose.yml": (
+                "name: app\n"
+                "services:\n"
+                "  agent:\n"
+                "    image: alpine\n"
+                "    container_name: agent-${NODE_NAME}\n"
+                "    labels:\n"
+                "      proxy: '${HOST_IP}:8080'\n"
+            ),
+        },
+    )
+    cfg = desired.service_config("app/agent")
+    assert cfg["container_name"] == "agent-frodo"
+    assert cfg["labels"]["proxy"].endswith(":8080")
+    assert desired.env.placeholders == ()

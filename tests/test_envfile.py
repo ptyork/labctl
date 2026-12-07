@@ -107,10 +107,10 @@ def test_render_env_is_literal() -> None:
 
 def test_append_node_vars(tmp_path: Path) -> None:
     path = tmp_path / "node.env"
-    path.write_text("SERVER_IP=10.0.0.1\n\n\n")
+    path.write_text("HOST_IP=10.0.0.1\n\n\n")
     append_node_vars(path, {"DATA_DIR": "/mnt/data", "NOTE": "two words"})
     assert path.read_text().splitlines() == [
-        "SERVER_IP=10.0.0.1",
+        "HOST_IP=10.0.0.1",
         "",
         "# Added by labctl (referenced by compose files but missing)",
         "DATA_DIR=/mnt/data",

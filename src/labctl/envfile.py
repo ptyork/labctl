@@ -15,7 +15,10 @@ from labctl.settings import Secrets
 
 NODE_ENV = "node.env"  # in nodes/<node>/: compiled into the bundle's .env, never copied itself
 SECRET = "_SECRET_"
-HOST_IP = "_HOST_IP_"  # filled with the node's address (see labctl.hostip)
+HOST_IP = "_HOST_IP_"  # sentinel value filled with the node's address (see labctl.hostip)
+# Built-in variables: auto-populated when referenced and not explicitly set in env files.
+HOST_IP_VAR = "HOST_IP"
+NODE_NAME_VAR = "NODE_NAME"
 # Absolute-path shaped: most variables are paths, and compose reads a relative bind source as a
 # named volume and rejects the project.
 PLACEHOLDER_PREFIX = "/labctl-missing/"
@@ -153,7 +156,17 @@ def compile_env(
     for value in list(merged.values()):
         wanted.update(match.group(1) or match.group(2) for match in _REF.finditer(value))
     for name in sorted(wanted - merged.keys()):
-        merged[name] = ask(name, secret=False)
+        if name == NODE_NAME_VAR:
+            merged[name] = node
+        elif name == HOST_IP_VAR:
+            if host_ip is None:
+                raise EnvError(
+                    f"{node}: {HOST_IP_VAR} is referenced, but the node's address is not known"
+                )
+            address = address or host_ip()
+            merged[name] = address
+        else:
+            merged[name] = ask(name, secret=False)
 
     return CompiledEnv(
         values={key: _expand(key, merged) for key in merged},
@@ -214,10 +227,11 @@ def preview_env(nodes_dir: Path, node: str) -> dict[str, str]:
     """A node's env without secrets or prompts, expanded where possible (for display)."""
     shared, own = read_sources(nodes_dir, node)
     merged = {k: v for values in [*shared, own] for k, v in values.items()}
+    context = {NODE_NAME_VAR: node, **merged}
     expanded: dict[str, str] = {}
     for key in merged:
         try:
-            expanded[key] = _expand(key, merged)
+            expanded[key] = _expand(key, context)
         except EnvError:
             expanded[key] = merged[key]
     return expanded

@@ -27,18 +27,62 @@ def test_host_ip_marker() -> None:
         calls.append("asked")
         return "10.11.12.51"
 
-    shared = [{"SERVER_IP": "_HOST_IP_", "URL": "http://${SERVER_IP}:8080"}]
+    shared = [{"HOST_IP": "_HOST_IP_", "URL": "http://${HOST_IP}:8080"}]
     env = compile_env("cirdan", shared, {"OTHER_IP": "_HOST_IP_"}, Secrets(), [], host_ip=lookup)
-    assert env.values["SERVER_IP"] == env.values["OTHER_IP"] == "10.11.12.51"
+    assert env.values["HOST_IP"] == env.values["OTHER_IP"] == "10.11.12.51"
     assert env.values["URL"] == "http://10.11.12.51:8080"
     assert calls == ["asked"]  # looked up once
 
     # A literal in node.env wins, and then nothing is looked up.
     calls.clear()
-    env = compile_env("cirdan", shared, {"SERVER_IP": "10.0.0.9"}, Secrets(), [], host_ip=lookup)
-    assert env.values["SERVER_IP"] == "10.0.0.9" and calls == []
-    with pytest.raises(EnvError, match="SERVER_IP is _HOST_IP_"):
+    env = compile_env("cirdan", shared, {"HOST_IP": "10.0.0.9"}, Secrets(), [], host_ip=lookup)
+    assert env.values["HOST_IP"] == "10.0.0.9" and calls == []
+    with pytest.raises(EnvError, match="HOST_IP is _HOST_IP_"):
         compile_env("cirdan", shared, {}, Secrets(), [])
+
+
+def test_builtin_host_ip_and_node_name() -> None:
+    calls: list[str] = []
+
+    def lookup() -> str:
+        calls.append("asked")
+        return "10.11.12.51"
+
+    # Unused built-ins are not injected and do not trigger an IP lookup.
+    unused = compile_env("node-a", [], {"TZ": "UTC"}, Secrets(), ["TZ"], host_ip=lookup)
+    assert "HOST_IP" not in unused.values and "NODE_NAME" not in unused.values and calls == []
+
+    # Referenced in compose or another env var: auto-populated without prompting.
+    env = compile_env(
+        "node-a",
+        [{"ALLOWED": "${NODE_NAME}.local,http://${HOST_IP}:8080"}],
+        {},
+        Secrets(),
+        ["HOST_IP", "NODE_NAME"],
+        host_ip=lookup,
+    )
+    assert env.placeholders == ()
+    assert env.values["HOST_IP"] == "10.11.12.51"
+    assert env.values["NODE_NAME"] == "node-a"
+    assert env.values["ALLOWED"] == "node-a.local,http://10.11.12.51:8080"
+    assert env.host_ip == "10.11.12.51" and calls == ["asked"]
+
+    # Explicit overrides in node.env win (and skip IP lookup).
+    calls.clear()
+    overridden = compile_env(
+        "node-a",
+        [],
+        {"HOST_IP": "10.0.0.99", "NODE_NAME": "custom"},
+        Secrets(),
+        ["HOST_IP", "NODE_NAME"],
+        host_ip=lookup,
+    )
+    assert overridden.values["HOST_IP"] == "10.0.0.99"
+    assert overridden.values["NODE_NAME"] == "custom"
+    assert calls == []
+
+    with pytest.raises(EnvError, match="HOST_IP is referenced"):
+        compile_env("node-a", [], {}, Secrets(), ["HOST_IP"])
 
 
 def test_the_local_node_runs_without_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
