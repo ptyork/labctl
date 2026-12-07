@@ -24,6 +24,7 @@ from labctl.collect import Collected, NodeView, OnNode, Record, current_state
 from labctl.envfile import CompiledEnv
 from labctl.layout import HOME_POINTER, RECORD
 from labctl.moves import DATA, VOLUME, Move
+from labctl.node import ArchiveReuse
 from labctl.planner import Migrate, Plan, Restore, Update, make_plan
 from labctl.remote import Remote
 from labctl.runtime import Container, NodeRuntime, Stop, TakeDown, analyse
@@ -146,10 +147,22 @@ class FakeNode:
     def data_state(self, appdata: str, key: str) -> str:
         return self.states.get(key, "missing")
 
-    def seed_from_archive(
+    def inspect_archive_reuse(
         self, appdata: str, staging: str, pairs: list[tuple[str, str]]
-    ) -> dict[str, str]:
-        return dict(self.seeded_archives)
+    ) -> ArchiveReuse:
+        return self.archive_reuse
+
+    def clone_archive_parallel(
+        self,
+        appdata: str,
+        staging: str,
+        entries: list[tuple[str, str]],
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> int:
+        self._call(f"clone {staging} {' '.join(f'{s}={e}' for s, e in entries)}")
+        if on_progress is not None:
+            on_progress(10, 10)
+        return 10
 
     def checksums(self, root: str, paths: list[str]) -> str:
         self._call(f"checksums {root} {' '.join(paths)}")
@@ -159,7 +172,7 @@ class FakeNode:
         pass
 
     states: dict[str, str] = {}
-    seeded_archives: dict[str, str] = {}
+    archive_reuse: ArchiveReuse = ArchiveReuse()
     checksum_text = "abc  heimdall/config.ini\n"
     sums_of: dict[str, str] = {}
 

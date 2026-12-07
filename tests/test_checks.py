@@ -424,3 +424,28 @@ def test_probe_script_marks_unreadable_dir_instead_of_empty(tmp_path: Path) -> N
         assert parsed[str(locked)].kind == "unreadable"
     finally:
         locked.chmod(0o700)
+
+
+def test_known_probes_skips_du_when_kind_matches_and_detects_disappearance(
+    fake_probe: FakeProbe,
+) -> None:
+    src_path = f"{ROOT_A}/plexms"
+    fake_probe["frodo"][src_path] = PathInfo("dir", 42 * 1024**3, WHEN, device="99")
+    fake_probe["cirdan"].update(OUTSIDE_OK)
+
+    findings1, first = check_paths([PLEX_MOVE], DESIRED, RECORDED)
+    assert findings1 == []
+    assert fake_probe.asked["frodo"] == [(src_path, "S")]
+
+    # Second pass under lock: probe returns kind-only PathInfo("dir"), size/newest/device reused.
+    fake_probe["frodo"][src_path] = PathInfo("dir")
+    findings2, second = check_paths([PLEX_MOVE], DESIRED, RECORDED, known_probes=first)
+    assert findings2 == []
+    assert fake_probe.asked["frodo"] == [(src_path, "-")]
+    assert second["frodo"][src_path] == PathInfo("dir", 42 * 1024**3, WHEN, device="99")
+
+    # If the directory disappeared before the lock, it must NOT reuse the old PathInfo.
+    fake_probe["frodo"].pop(src_path)
+    findings3, third = check_paths([PLEX_MOVE], DESIRED, RECORDED, known_probes=first)
+    assert third["frodo"][src_path].kind == "missing"
+    assert any("is missing on the source" in f.message for f in findings3)

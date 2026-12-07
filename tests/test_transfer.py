@@ -14,8 +14,9 @@ from test_apply import HEIMDALL, FakeNode, Nodes, work
 
 from labctl import docker, transfer
 from labctl.apply import Executor
-from labctl.node import NodeError, ensure_helper, reset_ensured_helpers
+from labctl.node import ArchiveReuse, NodeError, ensure_helper, reset_ensured_helpers
 from labctl.planner import Plan
+from labctl.progress import BAR_WIDTH, Progress, ProgressBar, format_elapsed, render_bar
 from labctl.remote import Remote, RemoteError
 
 
@@ -51,6 +52,78 @@ def test_progress_and_hash_parsers() -> None:
         f"1024 bytes copied\r{docker.SRC_SHA256_MARK} {digest}\nreal error here\n"
     )
     assert cleaned == "real error here"
+
+
+def test_parse_rsync_progress_and_bars() -> None:
+    p0 = transfer.TransferProgress(bytes_total=1000 * 1024**2)
+    # flist2 scanning phase
+    p1 = transfer.parse_rsync_progress("  142,000 files...", p0)
+    assert p1 is not None and p1.phase == "scanning" and p1.files_total == 142_000
+    scan_bars = transfer.make_transfer_bars(p1, 2.0, "direct")
+    assert [b.name for b in scan_bars] == ["files"]
+    assert scan_bars[0].fraction is None and "142k files found (direct)" in scan_bars[0].text
+
+    # 0 B delta check shows files + time bars (no useless 0 B data bar)
+    p2 = transfer.parse_rsync_progress(
+        "              0B   0%    0.00kB/s    0:00:00 (xfr#0, to-chk=115000/230000)", p1
+    )
+    assert p2 is not None and p2.bytes_done == 0 and p2.files_done == 115_000
+    delta_bars = transfer.make_transfer_bars(p2, 10.0, "direct")
+    assert [b.name for b in delta_bars] == ["files", "time"]
+    assert delta_bars[0].fraction == pytest.approx(0.5)
+    assert "0 B changed" in delta_bars[0].text
+    assert "~10s remaining" in delta_bars[1].text
+
+    # Active transfer shows data + files + time bars
+    p3 = transfer.parse_rsync_progress(
+        "    524,288,000B  50%   50.00MB/s    0:00:10 (xfr#1000, ir-chk=1000/2000)", p0
+    )
+    assert p3 is not None and p3.bytes_done == 524_288_000 and p3.files_transferred == 1000
+    bars = transfer.make_transfer_bars(p3, 10.0, "direct")
+    assert [b.name for b in bars] == ["data", "files", "time"]
+    assert bars[0].fraction == pytest.approx(0.5)
+    assert bars[1].fraction == pytest.approx(0.5)
+
+    # Archive reuse / delta with unknown bytes_total uses file progress for time ETA
+    p_reuse = transfer.TransferProgress(
+        bytes_done=10 * 1024**2, bytes_total=None, files_done=50_000, files_total=100_000
+    )
+    reuse_bars = transfer.make_transfer_bars(p_reuse, 10.0, "direct")
+    assert [b.name for b in reuse_bars] == ["data", "files", "time"]
+    assert reuse_bars[0].fraction is None
+    assert reuse_bars[2].fraction == pytest.approx(0.5)
+
+    # Parallel clone bars
+    assert transfer.make_clone_bars(0, 0, 0.5)[0].status == "scanning"
+    clone_bars = transfer.make_clone_bars(115_000, 230_000, 10.0)
+    assert [b.name for b in clone_bars] == ["files", "time"]
+    assert "115k / 230k files restored (reflink)" in clone_bars[0].text
+
+
+def test_progress_bar_rendering_and_vertical_layout() -> None:
+    bar = render_bar(0.37)
+    assert len(bar.plain) == BAR_WIDTH + 2
+    assert bar.plain.startswith("[") and bar.plain.endswith("]")
+    assert "37%" in bar.plain
+
+    indet = render_bar(None, status="scanning")
+    assert len(indet.plain) == BAR_WIDTH + 2
+    assert "scanning" in indet.plain
+
+    assert format_elapsed(14.9) == "14s"
+    assert format_elapsed(125) == "2m 05s"
+    assert format_elapsed(3840) == "1h 04m"
+
+    seen: list[str] = []
+    prog = Progress(seen.append)
+    prog.info("bench", "reusing archive via rsync --copy-dest (plexms)")
+    with prog.step("bench", "pre-copy plex (samwise → bench)") as step:
+        step.set_bars(ProgressBar("data", 0.5, "1.0 GB / 2.0 GB"))
+        step.result = "1.0 GB (direct)"
+    assert any("reusing archive" in s for s in seen)
+    assert any("pre-copy plex (samwise → bench): 1.0 GB (direct)" in s for s in seen)
+    rendered = prog.lines["bench"].render()
+    assert len(rendered.renderables) == 3  # node header, info line, done step
 
 
 def test_known_hosts_and_wrapper_scripts() -> None:
@@ -116,12 +189,25 @@ def test_large_running_migrate_uses_two_pass_online_precopy(
             delete: bool = False,
             whole_file: bool = False,
             checksum_since: int | None = None,
+            copy_dest: Any = (),
+            bytes_total: int | None = None,
             on_progress: Any = None,
-        ) -> int:
+        ) -> transfer.SyncResult:
             if on_progress:
-                on_progress(500 * 1024**2)
-            events.append(f"sync(whole={whole_file},delete={delete},since={checksum_since})")
-            return 500 * 1024**2
+                on_progress(
+                    transfer.TransferProgress(
+                        bytes_done=500 * 1024**2,
+                        bytes_total=bytes_total,
+                        files_done=100,
+                        files_total=100,
+                        files_transferred=100,
+                    )
+                )
+            events.append(
+                f"sync(whole={whole_file},delete={delete},since={checksum_since},"
+                f"copy_dest={list(copy_dest)},total={bytes_total})"
+            )
+            return transfer.SyncResult(500 * 1024**2, files_checked=100, files_transferred=100)
 
     @contextmanager
     def fake_open(*args: Any, **kwargs: Any) -> Iterator[FakeRsync]:
@@ -151,10 +237,67 @@ def test_large_running_migrate_uses_two_pass_online_precopy(
 
     # Pass 1 happened BEFORE stopping heimdall; Pass 2 delta + targeted checksum happened AFTER!
     assert events[:3] == [
-        "sync(whole=True,delete=False,since=None)",
+        f"sync(whole=True,delete=False,since=None,copy_dest=[],total={transfer.PRECOPY_THRESHOLD})",
         "compose stop heimdall",
-        "sync(whole=False,delete=True,since=1699999998)",
+        "sync(whole=False,delete=True,since=1699999998,copy_dest=[],total=None)",
     ]
+
+
+@pytest.mark.parametrize("cow", [True, False])
+def test_archive_reuse_chooses_cow_clone_vs_copy_dest_and_logs_skips(
+    cow: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CoW targets run parallel reflink clone; non-CoW targets pass rsync --copy-dest."""
+    sync_calls: list[dict[str, Any]] = []
+    messages: list[str] = []
+
+    class FakeRsync:
+        def source_epoch(self) -> int:
+            return 1_700_000_000
+
+        def sync(self, **kwargs: Any) -> transfer.SyncResult:
+            sync_calls.append(kwargs)
+            return transfer.SyncResult(0, files_checked=500, files_transferred=0)
+
+    @contextmanager
+    def fake_open(*args: Any, **kwargs: Any) -> Iterator[FakeRsync]:
+        yield FakeRsync()
+
+    monkeypatch.setattr("labctl.apply.open_direct_rsync", fake_open)
+    source_node, target_node = FakeNode(), FakeNode()
+    source_node.remote = Remote("cirdan")  # type: ignore[attr-defined]
+    target_node.remote = Remote("aragorn")  # type: ignore[attr-defined]
+    target_node.archive_reuse = ArchiveReuse(
+        cow=cow,
+        reused=(("heimdall", "heimdall", "heimdall-20261201-100000"),),
+        skipped=(("oldapp", "oldapp-20261101-090000", "removed"),),
+    )
+    nodes = Nodes(cirdan=source_node, aragorn=target_node)
+    source_work = work(tmp_path, node="cirdan", services=(), archive=HEIMDALL.archive)
+    target_work = work(tmp_path, node="aragorn", services=("heimdall",), archive=())
+    executor = Executor(
+        messages.append,
+        wait=5,
+        when=datetime(2026, 10, 31, 9, 0),
+        sizes={("cirdan", "heimdall"): transfer.PRECOPY_THRESHOLD},
+    )
+    executor.run(nodes, [target_work, source_work], Plan(operations=(HEIMDALL,)))  # type: ignore[arg-type]
+
+    assert any(
+        "skipping archive oldapp-20261101-090000 (removed, not migrated)" in m for m in messages
+    )
+    pass1 = sync_calls[0]
+    assert pass1["bytes_total"] is None  # archive reuse: ETA tracks file progress
+    if cow:
+        assert any(c.startswith("clone ") for c in target_node.calls)
+        assert pass1["delete"] is True
+        assert pass1["copy_dest"] == []
+        assert any("restore archive (heimdall): 10 files (reflink)" in m for m in messages)
+    else:
+        assert not any(c.startswith("clone ") for c in target_node.calls)
+        assert pass1["delete"] is False
+        assert pass1["copy_dest"] == [("heimdall", "heimdall-20261201-100000")]
+        assert any("reusing archive via rsync --copy-dest (heimdall)" in m for m in messages)
 
 
 @needs_docker
@@ -194,10 +337,11 @@ def test_real_docker_helper_build_and_hashed_tar_transfer(tmp_path: Path) -> Non
 
 
 @needs_docker
-def test_real_docker_seed_from_archive_picks_newest_non_failed_and_preserves_resumed(
-    tmp_path: Path,
-) -> None:
-    """seed_from_archive clones the newest non-failed archive into staging without clobbering."""
+def test_real_docker_archive_reuse_and_parallel_clone(tmp_path: Path) -> None:
+    """inspect_archive_reuse only reuses reason=='migrated' archives, skips 'removed', ignores
+    '-failed-', and clone_archive_parallel copies with live progress without clobbering."""
+    import json
+
     from labctl.node import Node
 
     local = Remote("local", local=True)
@@ -206,20 +350,52 @@ def test_real_docker_seed_from_archive_picks_newest_non_failed_and_preserves_res
 
     appdata = tmp_path / "appdata"
     arch = appdata / ".labctl" / "archive"
+    # Older migrated archive
     (arch / "plexms-20261101-090000").mkdir(parents=True)
     (arch / "plexms-20261101-090000" / "db.txt").write_text("old\n")
-    (arch / "plexms-20261201-100000").mkdir(parents=True)
+    (arch / "plexms-20261101-090000.labctl.json").write_text(json.dumps({"reason": "migrated"}))
+    # Newest migrated archive (with nested dir + space + symlink)
+    (arch / "plexms-20261201-100000" / "sub dir").mkdir(parents=True)
     (arch / "plexms-20261201-100000" / "db.txt").write_text("newest\n")
+    (arch / "plexms-20261201-100000" / "sub dir" / "a b.txt").write_text("nested\n")
+    (arch / "plexms-20261201-100000" / "link").symlink_to("db.txt")
+    (arch / "plexms-20261201-100000.labctl.json").write_text(json.dumps({"reason": "migrated"}))
+    # Failed archive (must be ignored)
     (arch / "plexms-failed-20261205-110000").mkdir(parents=True)
     (arch / "plexms-failed-20261205-110000" / "db.txt").write_text("failed\n")
+    # Removed archive (must be skipped, never reused)
+    (arch / "lidarr-20261202-100000").mkdir(parents=True)
+    (arch / "lidarr-20261202-100000" / "cfg.xml").write_text("retired\n")
+    (arch / "lidarr-20261202-100000.labctl.json").write_text(json.dumps({"reason": "removed"}))
 
     node = Node(local)
     staging = ".labctl/incoming/sync-test"
-    seeded = node.seed_from_archive(str(appdata), staging, [("plexms", "plexms")])
-    assert seeded == {"plexms": "plexms-20261201-100000"}
-    assert (appdata / staging / "plexms" / "db.txt").read_text() == "newest\n"
+    reuse = node.inspect_archive_reuse(
+        str(appdata), staging, [("plexms", "plexms"), ("lidarr", "lidarr")]
+    )
+    assert reuse.reused == (("plexms", "plexms", "plexms-20261201-100000"),)
+    assert reuse.skipped == (("lidarr", "lidarr-20261202-100000", "removed"),)
+    assert reuse.resumed == ()
 
-    # Re-running does not overwrite an existing resumed staging directory.
-    (appdata / staging / "plexms" / "db.txt").write_text("resumed\n")
-    assert node.seed_from_archive(str(appdata), staging, [("plexms", "plexms")]) == {}
-    assert (appdata / staging / "plexms" / "db.txt").read_text() == "resumed\n"
+    progress: list[tuple[int, int]] = []
+    cloned = node.clone_archive_parallel(
+        str(appdata),
+        staging,
+        [("plexms", "plexms-20261201-100000")],
+        on_progress=lambda d, t: progress.append((d, t)),
+    )
+    assert cloned == 3
+    assert progress and progress[0] == (0, 3) and progress[-1] == (3, 3)
+    assert (appdata / staging / "plexms" / "db.txt").read_text() == "newest\n"
+    assert (appdata / staging / "plexms" / "sub dir" / "a b.txt").read_text() == "nested\n"
+    assert (appdata / staging / "plexms" / "link").is_symlink()
+    # Original archive is completely untouched.
+    assert (arch / "plexms-20261201-100000" / "db.txt").read_text() == "newest\n"
+
+    # Re-inspecting detects existing staged dir as resumed and does not re-reuse it.
+    reuse2 = node.inspect_archive_reuse(
+        str(appdata), staging, [("plexms", "plexms"), ("lidarr", "lidarr")]
+    )
+    assert reuse2.reused == ()
+    assert reuse2.resumed == ("plexms",)
+    assert reuse2.skipped == (("lidarr", "lidarr-20261202-100000", "removed"),)

@@ -101,7 +101,11 @@ from labctl.state import (
 from labctl.text import human_size
 from labctl.transfer import (
     PRECOPY_THRESHOLD,
-    format_progress,
+    SyncResult,
+    TransferProgress,
+    human_count,
+    make_clone_bars,
+    make_transfer_bars,
     open_direct_rsync,
     transfer_data,
 )
@@ -507,10 +511,50 @@ class Executor:
         return self.sizes.get((node, data_spec(root, key)), self.sizes.get((node, key)))
 
     @staticmethod
-    def _progress_updater(
+    def _short_services(services: Sequence[str]) -> str:
+        short = [service_name(s) for s in services]
+        if len(set(short)) == len(short):
+            return ", ".join(short)
+        return ", ".join(services)
+
+    @staticmethod
+    def _sync_summary(res: SyncResult, *, delta: bool = False) -> str:
+        if delta:
+            if res.bytes_transferred == 0 and res.files_checked > 0:
+                return f"0 B delta, {human_count(res.files_checked)} files checked (direct)"
+            return f"{human_size(res.bytes_transferred)} delta (direct)"
+        if res.bytes_transferred == 0 and res.files_checked > 0:
+            return f"0 B changed, {human_count(res.files_checked)} files checked (direct)"
+        if res.files_transferred > 0:
+            return (
+                f"{human_size(res.bytes_transferred)}, "
+                f"{human_count(res.files_transferred)} files (direct)"
+            )
+        return f"{human_size(res.bytes_transferred)} (direct)"
+
+    @staticmethod
+    def _bytes_progress(
         step: Step, total: int | None, started: float, mode: str = ""
     ) -> Callable[[int], None]:
-        return lambda n: step.update(format_progress(n, total, time.monotonic() - started, mode))
+        def _update(done: int) -> None:
+            prog = TransferProgress(bytes_done=done, bytes_total=total, phase="copying")
+            step.set_bars(*make_transfer_bars(prog, time.monotonic() - started, mode))
+
+        return _update
+
+    @staticmethod
+    def _rsync_progress(
+        step: Step, started: float, mode: str = ""
+    ) -> Callable[[TransferProgress], None]:
+        return lambda prog: step.set_bars(
+            *make_transfer_bars(prog, time.monotonic() - started, mode)
+        )
+
+    @staticmethod
+    def _clone_progress(step: Step, started: float) -> Callable[[int, int], None]:
+        return lambda done, total: step.set_bars(
+            *make_clone_bars(done, total, time.monotonic() - started)
+        )
 
     def _verify_files_match(
         self,
@@ -563,7 +607,7 @@ class Executor:
         # Directory to directory: transferred together. A volume on either side: one stream each.
         keys = [k for k, new in pairs if not is_volume(k) and not is_volume(new)]
         streams = [(k, new) for k, new in pairs if is_volume(k) or is_volume(new)]
-        label = f"{', '.join(op.added)} {op.source} → {op.target}"
+        label = f"{self._short_services(op.added)} ({op.source} → {op.target})"
 
         stacks: dict[str, list[str]] = {}
         for service in op.removed:
@@ -578,10 +622,12 @@ class Executor:
         stopped = False
         keys_copied = False
 
-        # Large migrates: direct rsync with a deterministic staging dir (resumable on interrupt),
-        # seeded from the target's newest matching archive when one exists (local CoW clone / copy
-        # so unchanged files transfer 0 bytes over the wire). When services are running on source,
-        # Pass 1 runs online before stopping and Pass 2 syncs only the delta.
+        # Large migrates: direct rsync with a deterministic staging dir (resumable on interrupt).
+        # Archives with reason=="migrated" are reused without mutating the archive:
+        #   - CoW filesystems (ZFS/btrfs/XFS): parallel reflink clone into staging, then rsync
+        #   - Non-CoW filesystems (ext4): single-pass rsync --copy-dest against the archive
+        # When services are running on source, Pass 1 runs online before stopping and Pass 2 syncs
+        # only the delta.
         if keys and keys_size >= PRECOPY_THRESHOLD:
             sig = hashlib.sha256(",".join(sorted(keys)).encode()).hexdigest()[:12]
             sync_staging = f".labctl/incoming/sync-{op.source}-{sig}"
@@ -591,25 +637,56 @@ class Executor:
             ) as rsync_ch:
                 if rsync_ch is not None:
                     staging = sync_staging
-                    with self.steps.step(op.target, f"seed {label}") as seed_step:
-                        seeded = target.seed_from_archive(dst_root, staging, key_pairs)
-                        if seeded:
-                            seed_step.result = f"from archive ({', '.join(sorted(seeded))})"
+                    reuse = target.inspect_archive_reuse(dst_root, staging, key_pairs)
+                    for _, entry, reason in reuse.skipped:
+                        self.steps.info(
+                            op.target,
+                            f"skipping archive {entry} ({reason}, not migrated)",
+                        )
+                    if reuse.resumed:
+                        self.steps.info(
+                            op.target,
+                            f"resuming staged transfer ({', '.join(reuse.resumed)})",
+                        )
+                    copy_dest: list[tuple[str, str]] = []
+                    if reuse.reused:
+                        reused_names = ", ".join(dst_k for _, dst_k, _ in reuse.reused)
+                        clone_specs = [(src_k, entry) for src_k, _, entry in reuse.reused]
+                        if reuse.cow:
+                            target.log(f"restore archive ({reused_names})")
+                            with self.steps.step(
+                                op.target, f"restore archive ({reused_names})"
+                            ) as restore_step:
+                                started = time.monotonic()
+                                cloned = target.clone_archive_parallel(
+                                    dst_root,
+                                    staging,
+                                    clone_specs,
+                                    on_progress=self._clone_progress(restore_step, started),
+                                )
+                                restore_step.result = f"{human_count(cloned)} files (reflink)"
                         else:
-                            seed_step.result = "none"
+                            self.steps.info(
+                                op.target,
+                                f"reusing archive via rsync --copy-dest ({reused_names})",
+                            )
+                            copy_dest = clone_specs
+                    # When reusing an archive or resuming, transferred bytes will be a fraction of
+                    # total size; leave bytes_total unset so ETA tracks file progress accurately.
+                    known_total = None if (reuse.reused or reuse.resumed) else (keys_size or None)
                     if running_stacks:
                         target.log(f"pre-copy {label}")
                         t0 = rsync_ch.source_epoch()
                         with self.steps.step(op.target, f"pre-copy {label}") as step:
                             started = time.monotonic()
-                            done = rsync_ch.sync(
-                                delete=bool(seeded),
+                            pre = rsync_ch.sync(
+                                delete=bool(reuse.reused and reuse.cow),
                                 whole_file=True,
-                                on_progress=self._progress_updater(
-                                    step, keys_size or None, started, "direct"
-                                ),
+                                copy_dest=copy_dest,
+                                bytes_total=known_total,
+                                on_progress=self._rsync_progress(step, started, "direct"),
                             )
-                            step.result = f"{human_size(done)} (direct)"
+                            step.result = self._sync_summary(pre)
                         self._stop_migrating(source, src, running_stacks, undo)
                         stopped = True
                         undo.append(
@@ -624,15 +701,13 @@ class Executor:
                                 ),
                             )
                         )
-                        target.log(f"sync {label}")
-                        with self.steps.step(op.target, f"sync {label}") as step:
+                        target.log(f"final sync {label}")
+                        with self.steps.step(op.target, f"final sync {label}") as step:
                             started = time.monotonic()
                             delta = rsync_ch.sync(
                                 delete=True,
                                 checksum_since=max(t0 - 2, 0),
-                                on_progress=self._progress_updater(
-                                    step, None, started, "direct delta"
-                                ),
+                                on_progress=self._rsync_progress(step, started, "direct delta"),
                             )
                             if self.verify_files:
                                 step.update("verifying files")
@@ -642,7 +717,7 @@ class Executor:
                                     lambda: source.checksums(src_root, keys),
                                     lambda: target.checksums(f"{dst_root}/{staging}", keys),
                                 )
-                            step.result = f"{human_size(delta)} delta (direct)"
+                            step.result = self._sync_summary(delta, delta=True)
                     else:
                         stopped = True
                         target.log(f"sync {label}")
@@ -660,12 +735,12 @@ class Executor:
                         )
                         with self.steps.step(op.target, f"sync {label}") as step:
                             started = time.monotonic()
-                            done = rsync_ch.sync(
+                            res = rsync_ch.sync(
                                 delete=True,
                                 whole_file=True,
-                                on_progress=self._progress_updater(
-                                    step, keys_size or None, started, "direct"
-                                ),
+                                copy_dest=copy_dest,
+                                bytes_total=known_total,
+                                on_progress=self._rsync_progress(step, started, "direct"),
                             )
                             if self.verify_files:
                                 step.update("verifying files")
@@ -675,7 +750,7 @@ class Executor:
                                     lambda: source.checksums(src_root, keys),
                                     lambda: target.checksums(f"{dst_root}/{staging}", keys),
                                 )
-                            step.result = f"{human_size(done)} (direct)"
+                            step.result = self._sync_summary(res)
                     staged += key_pairs
                     keys_copied = True
 
@@ -699,9 +774,7 @@ class Executor:
                     target.remote,
                     dst_root,
                     staging,
-                    on_progress=lambda n: step.update(
-                        format_progress(n, keys_size or None, time.monotonic() - started)
-                    ),
+                    on_progress=self._bytes_progress(step, keys_size or None, started),
                 )
                 if self.verify_files:
                     step.update("verifying files")
@@ -743,7 +816,7 @@ class Executor:
                     target.remote,
                     dst_spec,
                     dst_folder,
-                    on_progress=self._progress_updater(step, stream_size, started),
+                    on_progress=self._bytes_progress(step, stream_size, started),
                 )
                 if self.verify_files:
                     step.update("verifying files")
@@ -912,7 +985,7 @@ class Executor:
                         (),
                         target.remote,
                         spec,
-                        on_progress=self._progress_updater(step, None, started),
+                        on_progress=self._bytes_progress(step, None, started),
                     )
                     if self.verify_files:
                         step.update("verifying files")

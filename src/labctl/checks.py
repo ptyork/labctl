@@ -125,6 +125,7 @@ def check_paths(
     *,
     replace_stale: bool = False,
     moves: Sequence[Move] = (),
+    known_probes: Mapping[str, Mapping[str, PathInfo]] | None = None,
 ) -> tuple[list[Finding], dict[str, dict[str, PathInfo]]]:
     """
     Probe the nodes for the data the operations and moves touch (read-only).
@@ -143,6 +144,10 @@ def check_paths(
             Data already at a target is archived instead of blocking (default: False).
         moves (Sequence[Move]):
             The plan's moves (default: none).
+        known_probes (Mapping[str, Mapping[str, PathInfo]] | None):
+            Previously measured probes (e.g. from the pre-lock plan). Already-measured directories
+            and files are re-checked for existence/kind only (skipping slow ``du``/``find``) and
+            their size/newest/device carried forward when kind still matches.
 
     Returns:
         tuple[list[Finding], dict[str, dict[str, PathInfo]]]:
@@ -215,7 +220,27 @@ def check_paths(
     for node in sorted(wanted.keys() | volumes.keys()):
         try:
             remote = node_remote(node)
-            results[node] = probe(remote, sorted(wanted.get(node, {}).items()))
+            known = known_probes.get(node, {}) if known_probes else {}
+            probe_args: list[tuple[str, str]] = []
+            reused: dict[str, PathInfo] = {}
+            for path, mode in sorted(wanted.get(node, {}).items()):
+                prev = known.get(path)
+                if mode == "S" and prev is not None and prev.has_data and prev.size is not None:
+                    probe_args.append((path, "-"))
+                    reused[path] = prev
+                else:
+                    probe_args.append((path, mode))
+            probed = probe(remote, probe_args)
+            for path, prev in reused.items():
+                fresh = probed.get(path)
+                if fresh is not None and fresh.kind == prev.kind:
+                    probed[path] = PathInfo(
+                        kind=fresh.kind,
+                        size=prev.size,
+                        newest=prev.newest,
+                        device=fresh.device or prev.device,
+                    )
+            results[node] = probed
             results[node].update(probe_volumes(remote, sorted(volumes.get(node, ()))))
         except RemoteError as exc:
             findings.append(Finding(Level.BLOCK, node, "", f"path checks failed: {exc}"))

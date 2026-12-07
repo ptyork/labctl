@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import posixpath
+import shlex
+import subprocess
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -18,7 +21,7 @@ from functools import partial
 from pathlib import Path
 
 from labctl import docker
-from labctl.layout import LOCK
+from labctl.layout import LOCK, SIDECAR
 from labctl.remote import MARK, Remote, RemoteError, execute
 from labctl.stack import Snapshot, snapshot
 from labctl.state import Stack
@@ -40,30 +43,94 @@ if [ "$(stat -c %d "$1")" != "$(stat -c %d "$(dirname "$2")")" ]; then echo else
 mv -T -- "$1" "$2"
 """
 
-# In the helper, on /x: seed staging/<src_key> from the newest non-failed archive matching
-# <dst_key>-YYYYMMDD-HHMMSS (when staging/<src_key> does not already exist). Uses --reflink=auto
-# for instant CoW clones on ZFS/btrfs/XFS without hardlink-mutation risk.
-_SEED_FROM_ARCHIVE = """\
+# In the helper, on /x: check CoW reflink capability and inspect newest non-failed archives for
+# each src=dst pair. Only archives whose sidecar has reason=="migrated" are eligible for reuse;
+# others (e.g. "removed") are reported as skipped.
+_INSPECT_ARCHIVE_REUSE = f"""\
 set -eu
 staging="$1"; shift
+mkdir -p /x/.labctl
+t1=$(mktemp /x/.labctl/.reflink.XXXXXX)
+t2="${{t1}}.c"
+printf x > "$t1"
+if cp --reflink=always -- "$t1" "$t2" 2>/dev/null; then
+  printf 'cow\\t1\\n'
+else
+  printf 'cow\\t0\\n'
+fi
+rm -f -- "$t1" "$t2"
 stamp='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]'
 for pair in "$@"; do
-  src_key="${pair%%=*}"
-  dst_key="${pair#*=}"
-  dest="/x/$staging/$src_key"
-  [ -e "$dest" ] && continue
+  src_key="${{pair%%=*}}"
+  dst_key="${{pair#*=}}"
+  if [ -e "/x/$staging/$src_key" ]; then
+    printf 'resumed\\t%s\\n' "$dst_key"
+    continue
+  fi
   best=""
   for cand in /x/.labctl/archive/"$dst_key"-$stamp; do
-    [ -e "$cand" ] || continue
+    [ -d "$cand" ] || continue
     case "$cand" in *-failed-*) continue ;; esac
     best="$cand"
   done
   [ -n "$best" ] || continue
-  mkdir -p "$(dirname "$dest")"
-  cp -a --reflink=auto -- "$best" "$dest"
-  printf '%s\\t%s\\n' "$dst_key" "${best#/x/.labctl/archive/}"
+  entry="${{best#/x/.labctl/archive/}}"
+  sidecar="$best{SIDECAR}"
+  reason=""
+  if [ -f "$sidecar" ]; then
+    reason=$(sed -n 's/.*"reason"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$sidecar" \\
+      | head -n1)
+  fi
+  if [ "$reason" = "migrated" ]; then
+    printf 'reuse\\t%s\\t%s\\t%s\\n' "$src_key" "$dst_key" "$entry"
+  else
+    printf 'skip\\t%s\\t%s\\t%s\\n' "$dst_key" "$entry" "${{reason:-unknown}}"
+  fi
 done
 """
+
+# In the helper, on /x: parallel CoW reflink clone of archive entries into staging/<src_key>.
+# Emits ``@@TOTAL@@ <N>`` once, then batch file counts (one integer per line) for live progress.
+_CLONE_ARCHIVE_PARALLEL = """\
+set -euo pipefail
+staging="$1"; shift
+total=0
+for spec in "$@"; do
+  entry="${spec#*=}"
+  n=$(find "/x/.labctl/archive/$entry" ! -type d -print0 | tr -cd '\\0' | wc -c)
+  total=$((total + n))
+done
+printf '@@TOTAL@@ %d\\n' "$total"
+procs=$(nproc 2>/dev/null || echo 4)
+for spec in "$@"; do
+  src_key="${spec%%=*}"
+  entry="${spec#*=}"
+  src="/x/.labctl/archive/$entry"
+  dst="/x/$staging/$src_key"
+  mkdir -p "$dst"
+  (
+    cd "$src"
+    mk='dst="$1"; shift; for d in "$@"; do mkdir -p "$dst/$d"; done'
+    cp_cmd='dst="$1"; shift; cp -a --reflink=auto --parents -- "$@" "$dst" && printf "%d\\n" "$#"'
+    find . -mindepth 1 -type d -print0 | xargs -0 -r -n 500 bash -c "$mk" _ "$dst"
+    find . ! -type d -print0 | xargs -0 -r -n 200 -P "$procs" bash -c "$cp_cmd" _ "$dst"
+  )
+done
+"""
+
+
+@dataclass(frozen=True)
+class ArchiveReuse:
+    """What archive reuse found on the target node before a migrate."""
+
+    cow: bool = False
+    # (src_key, dst_key, archive_entry) eligible for reuse (sidecar reason == "migrated")
+    reused: tuple[tuple[str, str, str], ...] = ()
+    # (dst_key, archive_entry, reason) skipped (e.g. reason == "removed")
+    skipped: tuple[tuple[str, str, str], ...] = ()
+    # dst_keys already present in staging (resumed from an interrupted pass)
+    resumed: tuple[str, ...] = ()
+
 
 # In the helper, on /x: missing, empty (a directory Docker made for a missing bind source) or data.
 _STATE = """\
@@ -233,23 +300,113 @@ class Node:
         """ "missing", "empty" or "data" for APPDATA_DIR/key."""
         return self.helper(appdata, _STATE, key).strip()
 
-    def seed_from_archive(
+    def inspect_archive_reuse(
         self, appdata: str, staging: str, pairs: Sequence[tuple[str, str]]
-    ) -> dict[str, str]:
-        """Seed ``staging/<src_key>`` from the newest non-failed archive matching ``dst_key``.
-
-        Returns ``{dst_key: archive_entry}`` for each key seeded.
-        """
+    ) -> ArchiveReuse:
+        """Check CoW reflink support and find eligible ``reason == 'migrated'`` archives."""
         if not pairs:
-            return {}
+            return ArchiveReuse()
         args = [f"{src}={dst}" for src, dst in pairs]
-        out = self.helper(appdata, _SEED_FROM_ARCHIVE, staging, *args)
-        seeded: dict[str, str] = {}
+        out = self.helper(appdata, _INSPECT_ARCHIVE_REUSE, staging, *args)
+        cow = False
+        reused: list[tuple[str, str, str]] = []
+        skipped: list[tuple[str, str, str]] = []
+        resumed: list[str] = []
         for line in out.splitlines():
-            key, sep, entry = line.partition("\t")
-            if sep and key and entry:
-                seeded[key] = entry
-        return seeded
+            parts = line.split("\t")
+            if not parts:
+                continue
+            kind = parts[0]
+            if kind == "cow" and len(parts) >= 2:
+                cow = parts[1] == "1"
+            elif kind == "reuse" and len(parts) >= 4:
+                reused.append((parts[1], parts[2], parts[3]))
+            elif kind == "skip" and len(parts) >= 4:
+                skipped.append((parts[1], parts[2], parts[3]))
+            elif kind == "resumed" and len(parts) >= 2:
+                resumed.append(parts[1])
+        return ArchiveReuse(cow, tuple(reused), tuple(skipped), tuple(resumed))
+
+    def clone_archive_parallel(
+        self,
+        appdata: str,
+        staging: str,
+        entries: Sequence[tuple[str, str]],
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> int:
+        """Parallel CoW reflink clone of ``(src_key, archive_entry)`` pairs into ``staging``."""
+        if not entries:
+            return 0
+        ensure_helper(self.remote)
+        args = [f"{src}={entry}" for src, entry in entries]
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "-v",
+            f"{appdata}:/x",
+            docker.helper_image(self.name),
+            "bash",
+            "-c",
+            _CLONE_ARCHIVE_PARALLEL,
+            "bash",
+            staging,
+            *args,
+        ]
+        proc = subprocess.Popen(
+            self.remote.argv(shlex.join(cmd)),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        err_chunks: list[bytes] = []
+
+        def _drain_err() -> None:
+            if proc.stderr is not None:
+                err_chunks.append(proc.stderr.read())
+
+        t_err = threading.Thread(target=_drain_err, daemon=True)
+        t_err.start()
+        total = 0
+        done = 0
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        buf = ""
+        while True:
+            raw = os.read(fd, 4096)
+            if not raw:
+                break
+            buf += raw.decode(errors="replace")
+            lines = buf.splitlines(keepends=True)
+            buf = ""
+            for line in lines:
+                if not line.endswith("\n"):
+                    buf = line
+                    continue
+                stripped = line.strip()
+                if stripped.startswith("@@TOTAL@@ "):
+                    val = stripped.split(None, 1)[1]
+                    if val.isdigit():
+                        total = int(val)
+                        if on_progress is not None:
+                            on_progress(0, total)
+                elif stripped.isdigit():
+                    done += int(stripped)
+                    if on_progress is not None:
+                        on_progress(done, total)
+        if buf.strip().isdigit():
+            done += int(buf.strip())
+            if on_progress is not None:
+                on_progress(done, total)
+        proc.stdout.close()
+        t_err.join()
+        code = proc.wait()
+        if proc.stderr:
+            proc.stderr.close()
+        if code:
+            err = b"".join(err_chunks).decode(errors="replace").strip()
+            raise NodeError(f"{self.name}: archive reflink clone failed: {err}")
+        return done
 
     def checksums(self, root: str, paths: list[str]) -> str:
         return self.helper(root, _SUMS, *paths, read_only=True)

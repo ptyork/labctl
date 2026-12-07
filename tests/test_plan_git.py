@@ -143,7 +143,7 @@ def test_apply_stops_when_under_lock_plan_is_blocked_and_unlocks_best_effort(
     blocked = planning.Planned(
         tree=tree, base=base, options=options, works=(), reasons=("1 check failed",)
     )
-    monkeypatch.setattr(rollout, "make_planned", lambda again, opts: blocked)
+    monkeypatch.setattr(rollout, "make_planned", lambda again, opts, **kw: blocked)
 
     said: list[str] = []
     with pytest.raises(ApplyError, match="Cannot apply under the lock \\(1 check failed\\)"):
@@ -172,7 +172,7 @@ def test_apply_keeps_locks_on_interrupted_rollback_and_unlocks_on_clean_interrup
     options = planning.Options((), False, (), False)
     tree, base = repo.snapshot(), repo.head()
     planned = planning.Planned(tree=tree, base=base, options=options, works=())
-    monkeypatch.setattr(rollout, "make_planned", lambda again, opts: planned)
+    monkeypatch.setattr(rollout, "make_planned", lambda again, opts, **kw: planned)
 
     # Clean rollback on KeyboardInterrupt -> unlocks and raises ApplyError
     class CleanInterruptExecutor:

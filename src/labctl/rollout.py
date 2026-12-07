@@ -154,7 +154,7 @@ def roll_out(
                     raise ApplyError(
                         "Cannot plan again under the lock:\n  " + "\n  ".join(again.errors)
                     )
-                computed = make_planned(again, options)
+                computed = make_planned(again, options, known_probes=planned.probes)
                 if computed.works is None:
                     raise ApplyError(computed.work_error)
                 if computed.reasons:

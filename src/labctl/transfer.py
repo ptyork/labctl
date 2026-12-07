@@ -33,6 +33,7 @@ from typing import Literal
 
 from labctl import docker
 from labctl import node as node_module
+from labctl.progress import ProgressBar, format_elapsed
 from labctl.remote import Remote, RemoteError
 from labctl.text import human_size
 
@@ -46,9 +47,35 @@ _PROGRESS_INTERVAL = 0.25  # seconds between progress callbacks
 
 _DD_BYTES = re.compile(r"(\d+)\s+bytes\b.*\bcopied\b")
 _RSYNC_BYTES = re.compile(r"^\s*([\d,]+)B?\s+\d+%")
+_RSYNC_CHK = re.compile(r"\(xfr#(\d+),\s*(?:to|ir)-chk=(\d+)/(\d+)\)")
+_RSYNC_FLIST = re.compile(r"^\s*([\d,]+)\s+files(?:\.\.\.|\s+to\s+consider)")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 
 ProgressCallback = Callable[[int], None]
+
+
+@dataclass(frozen=True)
+class TransferProgress:
+    """Live transfer snapshot for rendering progress bars."""
+
+    bytes_done: int = 0
+    bytes_total: int | None = None
+    files_done: int = 0
+    files_total: int | None = None
+    files_transferred: int = 0
+    phase: str = ""  # "scanning", "syncing", "copying"
+
+
+RsyncProgressCallback = Callable[[TransferProgress], None]
+
+
+@dataclass(frozen=True)
+class SyncResult:
+    """Outcome of a single rsync pass."""
+
+    bytes_transferred: int
+    files_checked: int = 0
+    files_transferred: int = 0
 
 
 @dataclass(frozen=True)
@@ -61,8 +88,87 @@ class TransferResult:
     passes: int = 1
 
 
+def human_count(count: int) -> str:
+    """Compact file count (``512``, ``14.2k``, ``230k``, ``1.2M``)."""
+    if count < 1000:
+        return str(count)
+    if count < 100_000:
+        return f"{count / 1000:.1f}k"
+    if count < 1_000_000:
+        return f"{count / 1000:.0f}k"
+    return f"{count / 1_000_000:.1f}M"
+
+
+def make_transfer_bars(
+    prog: TransferProgress, elapsed: float, mode: str = ""
+) -> tuple[ProgressBar, ...]:
+    """Build transient 20-char progress bars for data, files, and remaining time."""
+    bars: list[ProgressBar] = []
+    suffix = f" ({mode})" if mode else ""
+    rate = prog.bytes_done / elapsed if elapsed >= 0.5 and prog.bytes_done > 0 else 0.0
+
+    # Data bar (when transferring bytes, or when we have no file count like tar).
+    show_data = prog.bytes_done > 0 or (prog.files_total is None and prog.phase != "scanning")
+    if show_data:
+        if prog.bytes_total and prog.bytes_total > 0:
+            shown = min(prog.bytes_done, prog.bytes_total)
+            frac: float | None = shown / prog.bytes_total
+            label = f"{human_size(shown)} / {human_size(prog.bytes_total)}"
+        else:
+            frac = None
+            label = human_size(prog.bytes_done)
+        if rate > 0:
+            label += f" @ {human_size(int(rate))}/s"
+        bars.append(ProgressBar("data", frac, f"{label}{suffix}", status="copying"))
+
+    # Files bar (when scanning or syncing with file counts).
+    if prog.phase == "scanning":
+        found = human_count(prog.files_total or 0)
+        bars.append(ProgressBar("files", None, f"{found} files found{suffix}", status="scanning"))
+    elif prog.files_total and prog.files_total > 0:
+        done_f = min(prog.files_done, prog.files_total)
+        frac_f = done_f / prog.files_total
+        text_f = f"{human_count(done_f)} / {human_count(prog.files_total)} files"
+        if prog.bytes_done == 0:
+            text_f += f" checked (0 B changed){suffix}"
+        bars.append(ProgressBar("files", frac_f, text_f))
+
+    # Time bar (ETA based on byte progress when total size is known, else file progress).
+    eta_frac: float | None = None
+    if prog.bytes_done > 0 and prog.bytes_total and prog.bytes_total > 0:
+        eta_frac = min(prog.bytes_done / prog.bytes_total, 1.0)
+    elif prog.files_done > 0 and prog.files_total and prog.files_total > 0:
+        eta_frac = min(prog.files_done / prog.files_total, 1.0)
+    if eta_frac is not None and elapsed >= 1.0 and 0.01 <= eta_frac < 1.0:
+        rem = int(elapsed * (1.0 - eta_frac) / eta_frac)
+        bars.append(ProgressBar("time", eta_frac, f"~{format_elapsed(rem)} remaining"))
+    elif eta_frac is not None and eta_frac >= 1.0:
+        bars.append(ProgressBar("time", 1.0, "finishing..."))
+
+    return tuple(bars)
+
+
+def make_clone_bars(done: int, total: int, elapsed: float) -> tuple[ProgressBar, ...]:
+    """Build transient 20-char progress bars for parallel CoW archive restore."""
+    if total <= 0:
+        return (ProgressBar("files", None, "counting files...", status="scanning"),)
+    shown = min(done, total)
+    frac = shown / total
+    bars = [
+        ProgressBar(
+            "files",
+            frac,
+            f"{human_count(shown)} / {human_count(total)} files restored (reflink)",
+        )
+    ]
+    if elapsed >= 1.0 and 0.01 <= frac < 1.0:
+        rem = int(elapsed * (1.0 - frac) / frac)
+        bars.append(ProgressBar("time", frac, f"~{format_elapsed(rem)} remaining"))
+    return tuple(bars)
+
+
 def format_progress(done: int, total: int | None, elapsed: float, mode: str = "") -> str:
-    """Human-readable live transfer progress: bytes, rate, ETA, and transport mode."""
+    """Human-readable single-line transfer progress (bytes, rate, ETA, transport mode)."""
     parts: list[str] = []
     if total and total > 0:
         shown = min(done, total)
@@ -75,19 +181,9 @@ def format_progress(done: int, total: int | None, elapsed: float, mode: str = ""
         parts.append(f"{human_size(int(rate))}/s")
         if total and total > done and rate > 0:
             eta = int((total - done) / rate)
-            parts.append(f"~{_format_duration(eta)} left")
+            parts.append(f"~{format_elapsed(eta)} left")
     summary = " · ".join(parts)
     return f"{summary} ({mode})" if mode else summary
-
-
-def _format_duration(seconds: int) -> str:
-    if seconds < 60:
-        return f"{seconds}s"
-    minutes, rem = divmod(seconds, 60)
-    if minutes < 60:
-        return f"{minutes}m {rem:02d}s"
-    hours, minutes = divmod(minutes, 60)
-    return f"{hours}h {minutes:02d}m"
 
 
 def _parse_dd_bytes(line: str) -> int | None:
@@ -98,6 +194,41 @@ def _parse_dd_bytes(line: str) -> int | None:
 def _parse_rsync_bytes(line: str) -> int | None:
     match = _RSYNC_BYTES.match(line)
     return int(match.group(1).replace(",", "")) if match else None
+
+
+def parse_rsync_progress(line: str, prev: TransferProgress) -> TransferProgress | None:
+    """Parse one ``rsync --info=progress2,flist2`` line into an updated ``TransferProgress``."""
+    flist = _RSYNC_FLIST.match(line)
+    if flist:
+        return TransferProgress(
+            bytes_done=prev.bytes_done,
+            bytes_total=prev.bytes_total,
+            files_done=0,
+            files_total=int(flist.group(1).replace(",", "")),
+            files_transferred=prev.files_transferred,
+            phase="scanning",
+        )
+    bmatch = _RSYNC_BYTES.match(line)
+    if not bmatch:
+        return None
+    bytes_done = int(bmatch.group(1).replace(",", ""))
+    files_done = prev.files_done
+    files_total = prev.files_total
+    files_xfr = prev.files_transferred
+    chk = _RSYNC_CHK.search(line)
+    if chk:
+        files_xfr = int(chk.group(1))
+        rem, total = int(chk.group(2)), int(chk.group(3))
+        files_total = total
+        files_done = max(total - rem, 0)
+    return TransferProgress(
+        bytes_done=bytes_done,
+        bytes_total=prev.bytes_total,
+        files_done=files_done,
+        files_total=files_total,
+        files_transferred=files_xfr,
+        phase="syncing",
+    )
 
 
 def _extract_hash(text: str, marker: str) -> str:
@@ -577,15 +708,46 @@ class DirectRsync:
         session: DirectSession,
         src_spec: str,
         src_paths: Sequence[str],
+        dst_spec: str = "",
     ) -> None:
         self.session = session
         self.src_spec = src_spec
         self.src_paths = tuple(src_paths)
+        self.dst_spec = dst_spec
 
     def source_epoch(self) -> int:
         """Current Unix timestamp on ``source`` (used for targeted Pass 2 checksum re-check)."""
         out = self.session.source.run_script("date +%s").strip()
         return int(out) if out.isdigit() else int(time.time())
+
+    @contextmanager
+    def _copy_dest_dir(self, entries: Sequence[tuple[str, str]]) -> Iterator[str]:
+        """Create a temporary symlink dir on target for ``rsync --copy-dest`` (non-CoW reuse)."""
+        if not entries or not self.dst_spec:
+            yield ""
+            return
+        ref_rel = f".labctl/incoming/.ref-{secrets.token_hex(8)}"
+        target_node = node_module.Node(self.session.target)
+        args = [f"{src}={entry}" for src, entry in entries]
+        setup = """\
+set -eu
+ref="$1"; shift
+mkdir -p "/x/$ref"
+for spec in "$@"; do
+  src_key="${spec%%=*}"
+  entry="${spec#*=}"
+  mkdir -p "$(dirname "/x/$ref/$src_key")"
+  ln -s "/dst/.labctl/archive/$entry" "/x/$ref/$src_key"
+done
+"""
+        target_node.helper(self.dst_spec, setup, ref_rel, *args)
+        try:
+            yield f"/dst/{ref_rel}"
+        finally:
+            try:
+                target_node.helper(self.dst_spec, 'rm -rf -- "/x/$1"', ref_rel)
+            except node_module.NodeError:
+                pass
 
     def sync(
         self,
@@ -593,104 +755,142 @@ class DirectRsync:
         delete: bool = False,
         whole_file: bool = False,
         checksum_since: int | None = None,
-        on_progress: ProgressCallback | None = None,
-    ) -> int:
-        """Run one rsync pass from ``source`` to ``target``; returns bytes transferred."""
+        copy_dest: Sequence[tuple[str, str]] = (),
+        bytes_total: int | None = None,
+        on_progress: RsyncProgressCallback | None = None,
+    ) -> SyncResult:
+        """Run one rsync pass from ``source`` to ``target``; returns bytes and file counts."""
         s = self.session
         rsh = shlex.join(s.ssh_options("/key"))
         dst_path = f"/dst/{s.dst_folder}/" if s.dst_folder else "/dst/"
         dest = f"{s.target_user}@{s.connect_host}:{dst_path}"
-        flags = ["-aHAX", "--numeric-ids", "--sparse", "--info=progress2"]
-        if whole_file:
-            flags.append("--whole-file")
-        if delete:
-            flags.append("--delete")
-        if self.src_paths:
-            flags.append("-R")
-            src_args = ["--", *self.src_paths]
-        else:
-            src_args = ["./"]
-        rsync_cmd = ["rsync", *flags, "-e", rsh, *src_args, dest]
+        with self._copy_dest_dir(copy_dest) as ref_path:
+            flags = ["-aHAX", "--numeric-ids", "--sparse", "--info=progress2,flist2"]
+            if whole_file:
+                flags.append("--whole-file")
+            if delete:
+                flags.append("--delete")
+            if ref_path:
+                flags.append(f"--copy-dest={ref_path}")
+            if self.src_paths:
+                flags.append("-R")
+                src_args = ["--", *self.src_paths]
+            else:
+                src_args = ["./"]
+            rsync_cmd = ["stdbuf", "-oL", "rsync", *flags, "-e", rsh, *src_args, dest]
 
-        script_lines = ["set -euo pipefail", "cd /src", shlex.join(rsync_cmd)]
-        if checksum_since is not None:
-            # Re-verify files modified during Pass 1 with --checksum to prevent same-second
-            # mtime torn-read races on active databases (typically only a handful of files).
-            find_targets = shlex.join(self.src_paths) if self.src_paths else "."
-            check_cmd = shlex.join(
-                [
-                    "rsync",
-                    "-aHAX",
-                    "--numeric-ids",
-                    "--sparse",
-                    "--checksum",
-                    "--from0",
-                    "--files-from=$files",
-                    "-e",
-                    rsh,
-                    ".",
-                    dest,
+            script_lines = ["set -euo pipefail", "cd /src", shlex.join(rsync_cmd)]
+            if checksum_since is not None:
+                # Re-verify files modified during Pass 1 with --checksum to prevent same-second
+                # mtime torn-read races on active databases (typically only a handful of files).
+                find_targets = shlex.join(self.src_paths) if self.src_paths else "."
+                check_cmd = shlex.join(
+                    [
+                        "rsync",
+                        "-aHAX",
+                        "--numeric-ids",
+                        "--sparse",
+                        "--checksum",
+                        "--from0",
+                        "--files-from=$files",
+                        "-e",
+                        rsh,
+                        ".",
+                        dest,
+                    ]
+                ).replace("'--files-from=$files'", '--files-from="$files"')
+                script_lines += [
+                    "files=$(mktemp)",
+                    "trap 'rm -f \"$files\"' EXIT",
+                    f'find {find_targets} -type f -newermt "@{checksum_since}" -print0 > "$files"',
+                    f'if [ -s "$files" ]; then {check_cmd}; fi',
                 ]
-            ).replace("'--files-from=$files'", '--files-from="$files"')
-            script_lines += [
-                "files=$(mktemp)",
-                "trap 'rm -f \"$files\"' EXIT",
-                f'find {find_targets} -type f -newermt "@{checksum_since}" -print0 > "$files"',
-                f'if [ -s "$files" ]; then {check_cmd}; fi',
+            inner = "\n".join(script_lines) + "\n"
+            docker_cmd = [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                "host",
+                "-v",
+                f"{self.src_spec}:/src:ro",
+                "-v",
+                f"{s.src_tmp}:/key:ro",
+                docker.helper_image(s.source.host),
+                "bash",
+                "-c",
+                inner,
             ]
-        inner = "\n".join(script_lines) + "\n"
-        docker_cmd = [
-            "docker",
-            "run",
-            "--rm",
-            "--network",
-            "host",
-            "-v",
-            f"{self.src_spec}:/src:ro",
-            "-v",
-            f"{s.src_tmp}:/key:ro",
-            docker.helper_image(s.source.host),
-            "bash",
-            "-c",
-            inner,
-        ]
-        argv = s.source.argv(shlex.join(docker_cmd))
-        logger.debug("direct rsync %s -> %s (%s)", s.source.host, s.target.host, self.src_spec)
-        proc = subprocess.Popen(
-            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-        )
-        out_chunks: list[str] = []
-        err_chunks: list[str] = []
-        last_bytes = [0]
+            argv = s.source.argv(shlex.join(docker_cmd))
+            logger.debug("direct rsync %s -> %s (%s)", s.source.host, s.target.host, self.src_spec)
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            out_chunks: list[str] = []
+            err_chunks: list[str] = []
+            state = [TransferProgress(bytes_total=bytes_total)]
 
-        def track(n: int) -> None:
-            last_bytes[0] = n
-            if on_progress is not None:
-                on_progress(n)
+            def drain_rsync() -> None:
+                assert proc.stdout is not None
+                fd = proc.stdout.fileno()
+                buf = ""
+                last_emit = 0.0
+                dirty = False
+                while True:
+                    raw = os.read(fd, 4096)
+                    if not raw:
+                        break
+                    text = raw.decode(errors="replace")
+                    out_chunks.append(text)
+                    buf += text
+                    parts = re.split(r"[\r\n]", buf)
+                    buf = parts.pop()
+                    now = time.monotonic()
+                    for part in parts:
+                        updated = parse_rsync_progress(part, state[0])
+                        if updated is not None:
+                            state[0] = updated
+                            dirty = True
+                    if (
+                        dirty
+                        and on_progress is not None
+                        and (now - last_emit >= _PROGRESS_INTERVAL)
+                    ):
+                        last_emit = now
+                        dirty = False
+                        on_progress(state[0])
+                if buf:
+                    updated = parse_rsync_progress(buf, state[0])
+                    if updated is not None:
+                        state[0] = updated
+                        dirty = True
+                if dirty and on_progress is not None:
+                    on_progress(state[0])
 
-        t_out = threading.Thread(
-            target=_stream_stderr,
-            args=(proc.stdout, out_chunks, _parse_rsync_bytes, track),
-            daemon=True,
-        )
-        t_err = threading.Thread(
-            target=_stream_stderr,
-            args=(proc.stderr, err_chunks, lambda _: None, None),
-            daemon=True,
-        )
-        t_out.start()
-        t_err.start()
-        t_out.join()
-        t_err.join()
-        code = proc.wait()
-        if proc.stdout:
-            proc.stdout.close()
-        if proc.stderr:
-            proc.stderr.close()
-        if code:
-            errors = _clean_errors("".join(err_chunks) + "\n" + "".join(out_chunks))
-            raise RemoteError(f"rsync {s.source.host} → {s.target.host} failed: {errors}")
-        return last_bytes[0]
+            t_out = threading.Thread(target=drain_rsync, daemon=True)
+            t_err = threading.Thread(
+                target=_stream_stderr,
+                args=(proc.stderr, err_chunks, lambda _: None, None),
+                daemon=True,
+            )
+            t_out.start()
+            t_err.start()
+            t_out.join()
+            t_err.join()
+            code = proc.wait()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+            if code:
+                errors = _clean_errors("".join(err_chunks) + "\n" + "".join(out_chunks))
+                raise RemoteError(f"rsync {s.source.host} → {s.target.host} failed: {errors}")
+            final = state[0]
+            return SyncResult(
+                bytes_transferred=final.bytes_done,
+                files_checked=final.files_total or final.files_done,
+                files_transferred=final.files_transferred,
+            )
 
 
 @contextmanager
@@ -709,4 +909,4 @@ def open_direct_rsync(
         if session is None:
             yield None
             return
-        yield DirectRsync(session, src_spec, src_paths)
+        yield DirectRsync(session, src_spec, src_paths, dst_spec)

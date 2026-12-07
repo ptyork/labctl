@@ -1,13 +1,20 @@
-"""Apply's progress: one line per node, each step marked once it is done.
+"""Apply's progress: one vertical section per node, with transient progress bars on active steps.
 
-In a terminal the lines update in place, and the running step says what it is doing or waiting
-for, and for how long:
+In a terminal the live view updates in place; completed steps stay as a clean indented list, and
+the running step shows transient 20-char progress bars beneath it:
 
-    node-b  ✓ down docker  ✓ files  ✓ up lab-node-b: 5/5 running
-    node-a  ✓ down docker  ✓ files  … up lab-node-a: 15/16 running, waiting for plex (0:24)
+    bench
+      ✓ restore archive: bench-lidarr, bench-plexms (14s)
+      … pre-copy bench-media (samwise → bench) (1:12)
+          data:  [        37%         ] 12.4 GB / 33.2 GB @ 115 MB/s (direct)
+          files: [        62%         ] 142k / 230k files
+          time:  [        37%         ] ~2m 55s remaining
 
-Elsewhere (no terminal, and in tests) each finished step is a line of its own. Notes (anything
-else apply has to say) are printed above the lines.
+    samwise
+      ✓ files
+      ✓ up homelab-samwise: 16/16 running
+
+Elsewhere (no terminal, and in tests) each finished step is printed on its own line.
 """
 
 from __future__ import annotations
@@ -23,41 +30,109 @@ from rich.live import Live
 from rich.markup import escape
 from rich.text import Text
 
+BAR_WIDTH = 20
+
+
+@dataclass(frozen=True)
+class ProgressBar:
+    """One 20-char progress bar with embedded percentage, shown transiently under an active step."""
+
+    name: str  # e.g. "data", "files", "time"
+    fraction: float | None  # 0.0..1.0, or None when indeterminate
+    text: str  # trailing text after the bar
+    status: str = "..."  # centered text inside an indeterminate bar
+
+
+def format_elapsed(seconds: float) -> str:
+    """Compact human duration for step summaries (``14s``, ``2m 05s``, ``1h 04m``)."""
+    whole = max(int(seconds), 0)
+    if whole < 60:
+        return f"{whole}s"
+    minutes, rem = divmod(whole, 60)
+    if minutes < 60:
+        return f"{minutes}m {rem:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m"
+
+
+def render_bar(fraction: float | None, width: int = BAR_WIDTH, status: str = "...") -> Text:
+    """A ``width``-character bar with centered percentage (filled left-to-right via style)."""
+    bar = Text("[", style="dim")
+    if fraction is None:
+        bar.append(status[:width].center(width), style="cyan on grey23")
+    else:
+        clamped = max(0.0, min(1.0, fraction))
+        pct = int(round(clamped * 100))
+        filled = int(round(clamped * width))
+        label = f"{pct}%".center(width)
+        if filled > 0:
+            bar.append(label[:filled], style="bold black on green")
+        if filled < width:
+            bar.append(label[filled:], style="grey78 on grey23")
+    bar.append("]", style="dim")
+    return bar
+
 
 @dataclass
 class Step:
-    """A step running: what it says while it runs (``detail``) and once done (``result``)."""
+    """A step running: ``detail`` / ``bars`` while active, ``result`` once finished."""
 
     label: str
     detail: str = ""
+    bars: tuple[ProgressBar, ...] = ()
     result: str = ""
     started: float = field(default_factory=time.monotonic)
 
     def update(self, detail: str) -> None:
+        self.detail = detail
+        self.bars = ()
+
+    def set_bars(self, *bars: ProgressBar, detail: str = "") -> None:
+        self.bars = bars
         self.detail = detail
 
 
 @dataclass
 class _Line:
     node: str
-    done: list[tuple[bool, str]] = field(default_factory=list)  # (succeeded, label and result)
+    done: list[tuple[str, str]] = field(default_factory=list)  # ("ok"|"fail"|"info", text)
     current: Step | None = None
 
-    def render(self, width: int) -> Text:
-        text = Text()
-        text.append(self.node.ljust(width), style="bold")
-        for ok, what in self.done:
-            text.append("  ")
-            text.append("✓" if ok else "✗", style="bold green" if ok else "bold red")
-            text.append(f" {what}")
+    def render(self) -> Group:
+        rows: list[Text] = [Text(self.node, style="bold")]
+        for kind, what in self.done:
+            row = Text("  ")
+            if kind == "info":
+                row.append("· ", style="dim")
+                row.append(what, style="dim")
+            elif kind == "ok":
+                row.append("✓", style="bold green")
+                row.append(f" {what}")
+            else:
+                row.append("✗", style="bold red")
+                row.append(f" {what}")
+            rows.append(row)
         if self.current is not None:
             step = self.current
             elapsed = int(time.monotonic() - step.started)
-            text.append(f"  … {step.label}")
+            active = Text("  ")
+            active.append("…", style="bold cyan")
+            active.append(f" {step.label}")
             if step.detail:
-                text.append(f": {step.detail}")
-            text.append(f" ({elapsed // 60}:{elapsed % 60:02d})")
-        return text
+                active.append(f": {step.detail}")
+            active.append(f" ({elapsed // 60}:{elapsed % 60:02d})", style="dim")
+            rows.append(active)
+            if step.bars:
+                name_w = max(len(bar.name) for bar in step.bars) + 1
+                for bar in step.bars:
+                    brow = Text("      ")
+                    brow.append(f"{bar.name}:".ljust(name_w), style="dim")
+                    brow.append(" ")
+                    brow.append_text(render_bar(bar.fraction, status=bar.status))
+                    if bar.text:
+                        brow.append(f" {bar.text}")
+                    rows.append(brow)
+        return Group(*rows)
 
 
 class Progress:
@@ -91,6 +166,13 @@ class Progress:
         """Something apply says besides its steps (printed above the lines)."""
         self.say(text)
 
+    def info(self, node: str, message: str) -> None:
+        """Record an informational decision line inside ``node``'s section."""
+        line = self.lines.setdefault(node, _Line(node))
+        line.done.append(("info", message))
+        if self.live is None:
+            self.say(f"[dim]  · {node}: {escape(message)}[/]")
+
     @contextmanager
     def step(self, node: str, label: str) -> Iterator[Step]:
         """A step on ``node``: marked ✓ when the block ends, ✗ when it raises."""
@@ -101,24 +183,30 @@ class Progress:
             yield step
         except BaseException:
             line.current = None
-            line.done.append((False, label))
+            line.done.append(("fail", label))
             if self.live is None:
                 self.say(f"[bold red]✗[/] {node}: {escape(label)}")
             raise
+        elapsed = time.monotonic() - step.started
         line.current = None
         what = f"{label}: {step.result}" if step.result else label
-        line.done.append((True, what))
+        if elapsed >= 2.0:
+            what = f"{what} ({format_elapsed(elapsed)})"
+        line.done.append(("ok", what))
         if self.live is None:
             self.say(f"[green]✓[/] {node}: {escape(what)}")
 
 
 class _Lines:
-    """The live part: every node's line, as it is now."""
+    """The live part: every node's section, separated by a blank line."""
 
     def __init__(self, progress: Progress) -> None:
         self.progress = progress
 
     def __rich__(self) -> RenderableType:
-        lines = list(self.progress.lines.values())
-        width = max((len(line.node) for line in lines), default=0)
-        return Group(*(line.render(width) for line in lines))
+        blocks: list[RenderableType] = []
+        for idx, line in enumerate(self.progress.lines.values()):
+            if idx > 0:
+                blocks.append(Text(""))
+            blocks.append(line.render())
+        return Group(*blocks)

@@ -116,6 +116,8 @@ def make_planned(
     options: Options,
     notices: Sequence[str] = (),
     ask: Ask | None = None,
+    *,
+    known_probes: Mapping[str, Mapping[str, PathInfo]] | None = None,
 ) -> Planned:
     """
     Plan what was collected, and work out what blocks apply and what it asks about.
@@ -163,6 +165,7 @@ def make_planned(
         move_plan.recorded,
         replace_stale=options.replace_stale,
         moves=plan.moves,
+        known_probes=known_probes,
     )
     works: tuple[NodeWork, ...] | None
     try:
