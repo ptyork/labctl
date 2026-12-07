@@ -122,18 +122,18 @@ def make_transfer_bars(
             label += f" @ {human_size(int(rate))}/s"
         bars.append(ProgressBar("data", frac, f"{label}{suffix}", status="copying"))
 
-    # Files bar (when scanning or syncing with file counts).
+    # Files bar (when scanning or syncing with file-list entry counts).
     if prog.phase == "scanning":
         found = human_count(prog.files_total or 0)
-        bars.append(ProgressBar("files", None, f"{found} files found{suffix}", status="scanning"))
+        bars.append(ProgressBar("files", None, f"{found} entries found{suffix}", status="scanning"))
     elif prog.files_total and prog.files_total > 0:
         done_f = min(prog.files_done, prog.files_total)
         if prog.incremental:
-            text_f = f"{human_count(done_f)} / {human_count(prog.files_total)}+ files"
+            text_f = f"{human_count(done_f)} / {human_count(prog.files_total)}+ entries"
             frac_f: float | None = None
         else:
             frac_f = done_f / prog.files_total
-            text_f = f"{human_count(done_f)} / {human_count(prog.files_total)} files"
+            text_f = f"{human_count(done_f)} / {human_count(prog.files_total)} entries"
         if prog.bytes_done == 0:
             text_f += f" checked (0 B changed){suffix}"
         bars.append(ProgressBar("files", frac_f, text_f, status="scanning"))

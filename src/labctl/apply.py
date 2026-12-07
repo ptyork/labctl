@@ -79,7 +79,7 @@ from labctl.layout import (
 from labctl.moves import DATA, VOLUME, Move, move_paths
 from labctl.node import Node, NodeError
 from labctl.planner import Migrate, Plan, Remove, Restore, archived_keys
-from labctl.progress import Progress, Step
+from labctl.progress import Progress, Step, format_elapsed
 from labctl.remote import node_remote
 from labctl.repo import tag_name
 from labctl.runtime import NodeRuntime
@@ -175,6 +175,8 @@ class NodeWork:
     trash: tuple[str, ...] = ()
     # Volumes marked ``external: true`` in recorded state: never removed by archive.
     old_external_volumes: frozenset[str] = frozenset()
+    # Stacks on this node whose services, networks, volumes, and files are completely unchanged.
+    unchanged_stacks: frozenset[str] = frozenset()
 
 
 def _migrate_and_move(node: str, migrates: list[Migrate], moves: tuple[Move, ...]) -> str:
@@ -256,6 +258,16 @@ def node_work(plan: Plan, collected: Collected, scope: Scope) -> list[NodeWork]:
             if move.kind == VOLUME
             and not (is_volume(move.old) and volume_name(move.old) in ext_volumes)
         ]
+        unchanged_stacks = _unchanged_stacks(
+            node,
+            desired.state,
+            recorded,
+            ops,
+            old_projects=frozenset(view.on_node.projects if view.on_node else ()),
+            has_moves=bool(moves),
+            keep_drift=bool(view.drift),
+            from_node=view.source == "node",
+        )
         work.append(
             NodeWork(
                 node=node,
@@ -274,9 +286,68 @@ def node_work(plan: Plan, collected: Collected, scope: Scope) -> list[NodeWork]:
                 old_services=dict(recorded.services),
                 trash=trash,
                 old_external_volumes=ext_volumes,
+                unchanged_stacks=unchanged_stacks,
             )
         )
     return work
+
+
+def _unchanged_stacks(
+    node: str,
+    desired: NodeState,
+    recorded: NodeState,
+    ops: Sequence[object],
+    *,
+    old_projects: frozenset[str],
+    has_moves: bool,
+    keep_drift: bool,
+    from_node: bool,
+) -> frozenset[str]:
+    """Stacks on ``node`` that already run with identical config and no planned operations."""
+    if has_moves or keep_drift or not from_node:
+        return frozenset()
+    touched: set[str] = set()
+    for op in ops:
+        if isinstance(op, Migrate):
+            if op.source == node:
+                touched.update(
+                    recorded.services[s].stack for s in op.removed if s in recorded.services
+                )
+            if op.target == node:
+                touched.update(desired.services[s].stack for s in op.added if s in desired.services)
+        elif isinstance(op, Restore):
+            if op.node == node and op.service in desired.services:
+                touched.add(desired.services[op.service].stack)
+        elif hasattr(op, "service"):
+            svc = op.service
+            if svc in desired.services:
+                touched.add(desired.services[svc].stack)
+            if svc in recorded.services:
+                touched.add(recorded.services[svc].stack)
+    unchanged: set[str] = set()
+    for name, stack in desired.stacks.items():
+        if name in touched or name not in recorded.stacks or name not in old_projects:
+            continue
+        if recorded.stacks[name].files != stack.files:
+            continue
+        rec_svcs = {k: s.fingerprint for k, s in recorded.services.items() if s.stack == name}
+        des_svcs = {k: s.fingerprint for k, s in desired.services.items() if s.stack == name}
+        if rec_svcs != des_svcs:
+            continue
+        rec_nets = {
+            k: (n.config, n.services) for k, n in recorded.networks.items() if n.stack == name
+        }
+        des_nets = {
+            k: (n.config, n.services) for k, n in desired.networks.items() if n.stack == name
+        }
+        if rec_nets != des_nets:
+            continue
+        rec_vols = {k: (v.key, v.external) for k, v in recorded.volumes.items() if v.stack == name}
+        des_vols = {k: (v.key, v.external) for k, v in desired.volumes.items() if v.stack == name}
+        if rec_vols != des_vols:
+            continue
+        unchanged.add(name)
+    return frozenset(unchanged)
 
 
 def compose_labels(state: NodeState, key: str) -> dict[str, str]:
@@ -308,6 +379,9 @@ class Executor:
     sizes: Mapping[tuple[str, str], int] = field(default_factory=dict)
     # Also re-hash every file on disk on both nodes after transfer (slower; stream hash is default).
     verify_files: bool = False
+    # Runtime downtime tracking for migrated services (stop on source -> running on target).
+    _migrated_down: list[tuple[Migrate, float]] = field(default_factory=list, init=False)
+    _stack_up_at: dict[tuple[str, str], float] = field(default_factory=dict, init=False)
 
     @property
     def steps(self) -> Progress:
@@ -343,6 +417,8 @@ class Executor:
         restores = [op for op in plan.operations if isinstance(op, Restore)]
         changes = [work for work in works if not work.record_only]
         self.rolled_back = False
+        self._migrated_down = []
+        self._stack_up_at = {}
         try:
             for work in changes:
                 self.before[work.node] = nodes[work.node].snapshot()
@@ -361,6 +437,24 @@ class Executor:
             for work in works:
                 done = "recorded (nothing to change)" if work.record_only else "applied"
                 self.say(f"[green]✓[/] {work.node}: {done}")
+            for op, down_at in self._migrated_down:
+                added = set(op.added)
+                target_stacks = {
+                    svc.stack
+                    for svc in by_node[op.target].desired.state.services.values()
+                    if svc.key in added or svc.name in added
+                }
+                up_at = max(
+                    (self._stack_up_at.get((op.target, st), 0.0) for st in target_stacks),
+                    default=0.0,
+                )
+                if up_at > 0.0:
+                    dt = max(up_at - down_at, 0.0)
+                    shown_dt = "<1s" if dt < 1.0 else format_elapsed(dt)
+                    self.say(
+                        f"[green]✓[/] {self._short_services(op.added)}: "
+                        f"migrated {op.source} → {op.target} (downtime: {shown_dt})"
+                    )
             self.say("")
             if self.commit_with is not None:
                 self.commit = self.commit_with()
@@ -519,18 +613,14 @@ class Executor:
 
     @staticmethod
     def _sync_summary(res: SyncResult, *, delta: bool = False) -> str:
-        if delta:
-            if res.bytes_transferred == 0 and res.files_checked > 0:
-                return f"0 B delta, {human_count(res.files_checked)} files checked (direct)"
-            return f"{human_size(res.bytes_transferred)} delta (direct)"
-        if res.bytes_transferred == 0 and res.files_checked > 0:
-            return f"0 B changed, {human_count(res.files_checked)} files checked (direct)"
+        size = human_size(res.bytes_transferred)
         if res.files_transferred > 0:
-            return (
-                f"{human_size(res.bytes_transferred)}, "
-                f"{human_count(res.files_transferred)} files (direct)"
-            )
-        return f"{human_size(res.bytes_transferred)} (direct)"
+            return f"{size} / {human_count(res.files_transferred)} files changed (direct)"
+        if res.bytes_transferred == 0 and res.files_checked > 0:
+            return f"0 B / 0 files changed ({human_count(res.files_checked)} checked, direct)"
+        if res.bytes_transferred == 0:
+            return "0 B / 0 files changed (direct)"
+        return f"{size} changed (direct)"
 
     @staticmethod
     def _bytes_progress(
@@ -578,18 +668,26 @@ class Executor:
         src: NodeWork,
         running_stacks: Sequence[tuple[str, list[str]]],
         undo: Undo,
+        *,
+        section: str = "",
+        op: Migrate | None = None,
     ) -> None:
+        if not running_stacks:
+            return
+        down_at = time.monotonic()
         for name, services in running_stacks:
             stack = next(old_stack for old_stack in src.old_stacks if old_stack.name == name)
             source.log(f"stop {' '.join(services)}")
-            self.steps.note(f"{src.node}: stop {', '.join(services)}")
-            source.compose(src.old_home, stack, "stop", *services)
+            with self.steps.step(section or src.node, f"stop {', '.join(services)} on {src.node}"):
+                source.compose(src.old_home, stack, "stop", *services)
             undo.append(
                 (
                     f"start {' '.join(services)} on {src.node}",
                     partial(source.compose, src.old_home, stack, "start", *services),
                 )
             )
+        if op is not None:
+            self._migrated_down.append((op, down_at))
 
     def _migrate(
         self,
@@ -608,6 +706,7 @@ class Executor:
         keys = [k for k, new in pairs if not is_volume(k) and not is_volume(new)]
         streams = [(k, new) for k, new in pairs if is_volume(k) or is_volume(new)]
         label = f"{self._short_services(op.added)} ({op.source} → {op.target})"
+        section = f"migrate {label}"
 
         stacks: dict[str, list[str]] = {}
         for service in op.removed:
@@ -640,12 +739,12 @@ class Executor:
                     reuse = target.inspect_archive_reuse(dst_root, staging, key_pairs)
                     for _, entry, reason in reuse.skipped:
                         self.steps.info(
-                            op.target,
+                            section,
                             f"skipping archive {entry} ({reason}, not migrated)",
                         )
                     if reuse.resumed:
                         self.steps.info(
-                            op.target,
+                            section,
                             f"resuming staged transfer ({', '.join(reuse.resumed)})",
                         )
                     copy_dest: list[tuple[str, str]] = []
@@ -655,7 +754,7 @@ class Executor:
                         if reuse.cow:
                             target.log(f"restore archive ({reused_names})")
                             with self.steps.step(
-                                op.target, f"restore archive ({reused_names})"
+                                section, f"restore archive ({reused_names})"
                             ) as restore_step:
                                 started = time.monotonic()
                                 cloned = target.clone_archive_parallel(
@@ -667,7 +766,7 @@ class Executor:
                                 restore_step.result = f"{human_count(cloned)} files (reflink)"
                         else:
                             self.steps.info(
-                                op.target,
+                                section,
                                 f"reusing archive via rsync --copy-dest ({reused_names})",
                             )
                             copy_dest = clone_specs
@@ -677,7 +776,7 @@ class Executor:
                     if running_stacks:
                         target.log(f"pre-copy {label}")
                         t0 = rsync_ch.source_epoch()
-                        with self.steps.step(op.target, f"pre-copy {label}") as step:
+                        with self.steps.step(section, "pre-copy") as step:
                             started = time.monotonic()
                             pre = rsync_ch.sync(
                                 delete=bool(reuse.reused and reuse.cow),
@@ -687,7 +786,9 @@ class Executor:
                                 on_progress=self._rsync_progress(step, started, "direct"),
                             )
                             step.result = self._sync_summary(pre)
-                        self._stop_migrating(source, src, running_stacks, undo)
+                        self._stop_migrating(
+                            source, src, running_stacks, undo, section=section, op=op
+                        )
                         stopped = True
                         undo.append(
                             (
@@ -702,7 +803,7 @@ class Executor:
                             )
                         )
                         target.log(f"final sync {label}")
-                        with self.steps.step(op.target, f"final sync {label}") as step:
+                        with self.steps.step(section, "final sync") as step:
                             started = time.monotonic()
                             delta = rsync_ch.sync(
                                 delete=True,
@@ -733,7 +834,7 @@ class Executor:
                                 ),
                             )
                         )
-                        with self.steps.step(op.target, f"sync {label}") as step:
+                        with self.steps.step(section, "sync") as step:
                             started = time.monotonic()
                             res = rsync_ch.sync(
                                 delete=True,
@@ -755,7 +856,7 @@ class Executor:
                     keys_copied = True
 
         if not stopped:
-            self._stop_migrating(source, src, running_stacks, undo)
+            self._stop_migrating(source, src, running_stacks, undo, section=section, op=op)
             target.log(f"copy {label}")
             undo.append(
                 (
@@ -765,7 +866,7 @@ class Executor:
             )
 
         if keys and not keys_copied:
-            with self.steps.step(op.target, f"migrate {label}") as step:
+            with self.steps.step(section, "copy") as step:
                 started = time.monotonic()
                 result = transfer_data(
                     source.remote,
@@ -790,9 +891,9 @@ class Executor:
         for key, new_key in streams:
             spec = mount_spec(src_root, key)
             if not self._data_there(source, src_root, key):
-                self.steps.note(
-                    f"[yellow]![/] migrate {label}: {key_label(key)} is not on {op.source}; "
-                    "nothing to copy"
+                self.steps.info(
+                    section,
+                    f"{key_label(key)} is not on {op.source}; nothing to copy",
                 )
                 continue
             if is_volume(new_key):
@@ -807,7 +908,7 @@ class Executor:
                 dest = f"{dst_root}/{staging}/{name}"
                 staged.append((name, new_key))
             stream_size = self._size_of(op.source, src_root, key)
-            with self.steps.step(op.target, f"migrate {label} ({key_label(new_key)})") as step:
+            with self.steps.step(section, f"copy ({key_label(new_key)})") as step:
                 started = time.monotonic()
                 result = transfer_data(
                     source.remote,
@@ -1118,8 +1219,18 @@ class Executor:
         # c. Files. On undo, once the old files are back, the stacks that kept their containers and
         # are brought up below come back as they were (compose recreates what apply changed).
         kept = [stack for stack in active if stack not in stopping]
+        taken_down = {down.project for down in work.runtime.take_down}
+        skip_up = {
+            stack.name
+            for stack in kept
+            if stack.name in work.unchanged_stacks
+            and stack.name in was_up
+            and stack.name not in work.runtime.partly_up
+            and not work.runtime.held_in(stack.name)
+            and stack.name not in taken_down
+        }
         for stack in kept:
-            if stack.name in start:
+            if stack.name in start and stack.name not in skip_up:
                 undo.append(self._as_before(node, home, stack, stack.name in was_up, work))
         node.log("files")
         with self.steps.step(work.node, "files"):
@@ -1136,14 +1247,16 @@ class Executor:
             node.run("cp", "-a", f"{home}/.labctl/previous", f"{home}/{edits}")
             self.steps.note(f"{work.node}: files edited on the node archived to {edits}")
 
-        # d. Up: the stacks that run after apply, each waited for. The others stay down with their
-        # new files.
+        # d. Up: only stacks that changed (or are new/restarted), each waited for. Untouched
+        # running stacks are left alone; stacks that stay down are checked with `config`.
         had_containers = {stack.name for stack in kept}
         for stack in wanted:
             if stack.name not in start:
                 node.log(f"check {stack.name}")
                 with self.steps.step(work.node, f"{stack.name}: files only, stays down"):
                     node.compose(home, stack, "config", "--quiet")
+                continue
+            if stack.name in skip_up:
                 continue
             node.log(f"up {stack.name}")
             if stack.name not in had_containers:  # a new stack goes again; others are restored
@@ -1181,6 +1294,7 @@ class Executor:
                     )
                     node.compose(home, stack, "up", "--no-start", *build, *held, watch=step.update)
                 self._wait_up(node, work, stack, step)
+                self._stack_up_at[(work.node, stack.name)] = time.monotonic()
                 changes = container_changes(
                     self.before.get(work.node, {}),
                     node.snapshot(),

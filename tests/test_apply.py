@@ -1162,3 +1162,64 @@ def test_wait_up_checks_all_replicas_and_skips_zero_replicas(tmp_path: Path) -> 
         ]
     )
     run(healthy, job)
+
+
+def test_unchanged_running_stack_is_skipped_on_node_up(tmp_path: Path) -> None:
+    """Adding a second stack on a node does not run `compose up` on an untouched running stack."""
+    prod_stack = Stack("homelab-cirdan", ("docker-compose.yml",))
+    test_stack = Stack("homelab-test", ("bench.yml",))
+    prod_svc = Service("plex", ("plex",), fingerprint="fp-prod", stack="homelab-cirdan")
+    test_svc = Service("heimdall", ("heimdall",), fingerprint="fp-test", stack="homelab-test")
+    recorded = NodeState(
+        "cirdan",
+        services={prod_svc.key: prod_svc},
+        stacks={"homelab-cirdan": prod_stack},
+    )
+    desired_state = NodeState(
+        "cirdan",
+        services={prod_svc.key: prod_svc, test_svc.key: test_svc},
+        stacks={"homelab-cirdan": prod_stack, "homelab-test": test_stack},
+    )
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    dirs = Dirs(HOME, APPDATA)
+    desired = Desired(
+        "cirdan",
+        bundle,
+        CompiledEnv({"DEPLOY_DIR": HOME, "APPDATA_DIR": APPDATA}),
+        {},
+        desired_state,
+        {"docker-compose.yml": "old\n", "bench.yml": "new\n"},
+    )
+    on_node = OnNode(
+        applied=None,
+        files={"docker-compose.yml": "old\n"},
+        names={"docker-compose.yml": "file"},
+        projects=("homelab-cirdan",),
+    )
+    collected = Collected(
+        nodes={
+            "cirdan": NodeView(
+                desired=desired,
+                recorded=recorded,
+                recorded_dirs=dirs,
+                on_node=on_node,
+                source="node",
+            )
+        },
+        scope=Scope(),
+    )
+    plan = make_plan({"cirdan": desired_state}, {"cirdan": recorded}, Scope())
+    [job] = node_work(plan, collected, Scope())
+    assert job.unchanged_stacks == frozenset({"homelab-cirdan"})
+    job = replace(
+        job,
+        runtime=NodeRuntime(
+            start=frozenset({"homelab-cirdan", "homelab-test"}),
+            running=frozenset({"homelab-cirdan"}),
+        ),
+    )
+    node = FakeNode()
+    run(node, job)
+    assert f"compose {HOME} homelab-test up -d --remove-orphans" in node.calls
+    assert f"compose {HOME} homelab-cirdan up -d --remove-orphans" not in node.calls

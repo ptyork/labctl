@@ -61,7 +61,7 @@ def test_parse_rsync_progress_and_bars() -> None:
     assert p1 is not None and p1.phase == "scanning" and p1.files_total == 142_000
     scan_bars = transfer.make_transfer_bars(p1, 2.0, "direct")
     assert [b.name for b in scan_bars] == ["files"]
-    assert scan_bars[0].fraction is None and "142k files found (direct)" in scan_bars[0].text
+    assert scan_bars[0].fraction is None and "142k entries found (direct)" in scan_bars[0].text
 
     # 0 B delta check shows files + time bars (no useless 0 B data bar)
     p2 = transfer.parse_rsync_progress(
@@ -92,7 +92,7 @@ def test_parse_rsync_progress_and_bars() -> None:
     assert p_inc is not None and p_inc.incremental
     inc_bars = transfer.make_transfer_bars(p_inc, 10.0, "direct")
     assert inc_bars[1].fraction is None
-    assert "40.3k / 41.3k+ files" in inc_bars[1].text
+    assert "40.3k / 41.3k+ entries" in inc_bars[1].text
 
     # Archive reuse / delta with unknown bytes_total uses file progress for time ETA
     p_reuse = transfer.TransferProgress(
@@ -235,10 +235,11 @@ def test_large_running_migrate_uses_two_pass_online_precopy(
     target_node.remote = Remote("aragorn")  # type: ignore[attr-defined]
     nodes = Nodes(cirdan=source_node, aragorn=target_node)
 
+    messages: list[str] = []
     source_work = work(tmp_path, node="cirdan", services=(), archive=HEIMDALL.archive)
     target_work = work(tmp_path, node="aragorn", services=("heimdall",), archive=())
     executor = Executor(
-        lambda _: None,
+        messages.append,
         wait=5,
         when=datetime(2026, 10, 31, 9, 0),
         sizes={("cirdan", "heimdall"): transfer.PRECOPY_THRESHOLD},
@@ -251,6 +252,14 @@ def test_large_running_migrate_uses_two_pass_online_precopy(
         "compose stop heimdall",
         "sync(whole=False,delete=True,since=1699999998,copy_dest=[],total=None)",
     ]
+    # All migration steps live in the dedicated migrate section in chronological order, and
+    # downtime is reported in the final summary.
+    mig_lines = [m for m in messages if "migrate heimdall (cirdan → aragorn):" in m]
+    assert len(mig_lines) == 3
+    assert "pre-copy: 500.0 MB / 100 files changed (direct)" in mig_lines[0]
+    assert "stop heimdall on cirdan" in mig_lines[1]
+    assert "final sync: 500.0 MB / 100 files changed (direct)" in mig_lines[2]
+    assert any("heimdall: migrated cirdan → aragorn (downtime:" in m for m in messages)
 
 
 @pytest.mark.parametrize("cow", [True, False])
