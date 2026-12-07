@@ -12,7 +12,7 @@ import json
 import logging
 import posixpath
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -38,6 +38,31 @@ if [ -e "$2" ] || [ -L "$2" ]; then echo "target already exists: $2" >&2; exit 1
 mkdir -p "$(dirname "$2")"
 if [ "$(stat -c %d "$1")" != "$(stat -c %d "$(dirname "$2")")" ]; then echo elsewhere; exit 0; fi
 mv -T -- "$1" "$2"
+"""
+
+# In the helper, on /x: seed staging/<src_key> from the newest non-failed archive matching
+# <dst_key>-YYYYMMDD-HHMMSS (when staging/<src_key> does not already exist). Uses --reflink=auto
+# for instant CoW clones on ZFS/btrfs/XFS without hardlink-mutation risk.
+_SEED_FROM_ARCHIVE = """\
+set -eu
+staging="$1"; shift
+stamp='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]'
+for pair in "$@"; do
+  src_key="${pair%%=*}"
+  dst_key="${pair#*=}"
+  dest="/x/$staging/$src_key"
+  [ -e "$dest" ] && continue
+  best=""
+  for cand in /x/.labctl/archive/"$dst_key"-$stamp; do
+    [ -e "$cand" ] || continue
+    case "$cand" in *-failed-*) continue ;; esac
+    best="$cand"
+  done
+  [ -n "$best" ] || continue
+  mkdir -p "$(dirname "$dest")"
+  cp -a --reflink=auto -- "$best" "$dest"
+  printf '%s\\t%s\\n' "$dst_key" "${best#/x/.labctl/archive/}"
+done
 """
 
 # In the helper, on /x: missing, empty (a directory Docker made for a missing bind source) or data.
@@ -207,6 +232,24 @@ class Node:
     def data_state(self, appdata: str, key: str) -> str:
         """ "missing", "empty" or "data" for APPDATA_DIR/key."""
         return self.helper(appdata, _STATE, key).strip()
+
+    def seed_from_archive(
+        self, appdata: str, staging: str, pairs: Sequence[tuple[str, str]]
+    ) -> dict[str, str]:
+        """Seed ``staging/<src_key>`` from the newest non-failed archive matching ``dst_key``.
+
+        Returns ``{dst_key: archive_entry}`` for each key seeded.
+        """
+        if not pairs:
+            return {}
+        args = [f"{src}={dst}" for src, dst in pairs]
+        out = self.helper(appdata, _SEED_FROM_ARCHIVE, staging, *args)
+        seeded: dict[str, str] = {}
+        for line in out.splitlines():
+            key, sep, entry = line.partition("\t")
+            if sep and key and entry:
+                seeded[key] = entry
+        return seeded
 
     def checksums(self, root: str, paths: list[str]) -> str:
         return self.helper(root, _SUMS, *paths, read_only=True)

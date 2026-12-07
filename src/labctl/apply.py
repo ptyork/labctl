@@ -578,59 +578,105 @@ class Executor:
         stopped = False
         keys_copied = False
 
-        # Large running-service migrates: two-pass direct rsync (Pass 1 online, stop, Pass 2 delta)
-        # with a deterministic staging dir so an interrupted Pass 1 resumes cleanly.
-        if keys and running_stacks and keys_size >= PRECOPY_THRESHOLD:
+        # Large migrates: direct rsync with a deterministic staging dir (resumable on interrupt),
+        # seeded from the target's newest matching archive when one exists (local CoW clone / copy
+        # so unchanged files transfer 0 bytes over the wire). When services are running on source,
+        # Pass 1 runs online before stopping and Pass 2 syncs only the delta.
+        if keys and keys_size >= PRECOPY_THRESHOLD:
             sig = hashlib.sha256(",".join(sorted(keys)).encode()).hexdigest()[:12]
             sync_staging = f".labctl/incoming/sync-{op.source}-{sig}"
+            key_pairs = [(key, to_target.get(key, key)) for key in keys]
             with open_direct_rsync(
                 source.remote, src_root, keys, target.remote, dst_root, sync_staging
             ) as rsync_ch:
                 if rsync_ch is not None:
                     staging = sync_staging
-                    target.log(f"pre-copy {label}")
-                    t0 = rsync_ch.source_epoch()
-                    with self.steps.step(op.target, f"pre-copy {label}") as step:
-                        started = time.monotonic()
-                        done = rsync_ch.sync(
-                            whole_file=True,
-                            on_progress=lambda n: step.update(
-                                format_progress(
-                                    n, keys_size or None, time.monotonic() - started, "direct"
-                                )
-                            ),
-                        )
-                        step.result = f"{human_size(done)} (direct)"
-                    self._stop_migrating(source, src, running_stacks, undo)
-                    stopped = True
-                    undo.append(
-                        (
-                            f"archive the partial copy on {op.target}",
-                            partial(
-                                self._archive_if_there, target, dst_root, staging, "incoming-failed"
-                            ),
-                        )
-                    )
-                    target.log(f"sync {label}")
-                    with self.steps.step(op.target, f"sync {label}") as step:
-                        started = time.monotonic()
-                        delta = rsync_ch.sync(
-                            delete=True,
-                            checksum_since=max(t0 - 2, 0),
-                            on_progress=lambda n: step.update(
-                                format_progress(n, None, time.monotonic() - started, "direct delta")
-                            ),
-                        )
-                        if self.verify_files:
-                            step.update("verifying files")
-                            self._verify_files_match(
-                                f"migrate {label}",
-                                op.target,
-                                lambda: source.checksums(src_root, keys),
-                                lambda: target.checksums(f"{dst_root}/{staging}", keys),
+                    with self.steps.step(op.target, f"seed {label}") as seed_step:
+                        seeded = target.seed_from_archive(dst_root, staging, key_pairs)
+                        if seeded:
+                            seed_step.result = f"from archive ({', '.join(sorted(seeded))})"
+                        else:
+                            seed_step.result = "none"
+                    if running_stacks:
+                        target.log(f"pre-copy {label}")
+                        t0 = rsync_ch.source_epoch()
+                        with self.steps.step(op.target, f"pre-copy {label}") as step:
+                            started = time.monotonic()
+                            done = rsync_ch.sync(
+                                delete=bool(seeded),
+                                whole_file=True,
+                                on_progress=self._progress_updater(
+                                    step, keys_size or None, started, "direct"
+                                ),
                             )
-                        step.result = f"{human_size(delta)} delta (direct)"
-                    staged += [(key, to_target.get(key, key)) for key in keys]
+                            step.result = f"{human_size(done)} (direct)"
+                        self._stop_migrating(source, src, running_stacks, undo)
+                        stopped = True
+                        undo.append(
+                            (
+                                f"archive the partial copy on {op.target}",
+                                partial(
+                                    self._archive_if_there,
+                                    target,
+                                    dst_root,
+                                    staging,
+                                    "incoming-failed",
+                                ),
+                            )
+                        )
+                        target.log(f"sync {label}")
+                        with self.steps.step(op.target, f"sync {label}") as step:
+                            started = time.monotonic()
+                            delta = rsync_ch.sync(
+                                delete=True,
+                                checksum_since=max(t0 - 2, 0),
+                                on_progress=self._progress_updater(
+                                    step, None, started, "direct delta"
+                                ),
+                            )
+                            if self.verify_files:
+                                step.update("verifying files")
+                                self._verify_files_match(
+                                    f"migrate {label}",
+                                    op.target,
+                                    lambda: source.checksums(src_root, keys),
+                                    lambda: target.checksums(f"{dst_root}/{staging}", keys),
+                                )
+                            step.result = f"{human_size(delta)} delta (direct)"
+                    else:
+                        stopped = True
+                        target.log(f"sync {label}")
+                        undo.append(
+                            (
+                                f"archive the partial copy on {op.target}",
+                                partial(
+                                    self._archive_if_there,
+                                    target,
+                                    dst_root,
+                                    staging,
+                                    "incoming-failed",
+                                ),
+                            )
+                        )
+                        with self.steps.step(op.target, f"sync {label}") as step:
+                            started = time.monotonic()
+                            done = rsync_ch.sync(
+                                delete=True,
+                                whole_file=True,
+                                on_progress=self._progress_updater(
+                                    step, keys_size or None, started, "direct"
+                                ),
+                            )
+                            if self.verify_files:
+                                step.update("verifying files")
+                                self._verify_files_match(
+                                    f"migrate {label}",
+                                    op.target,
+                                    lambda: source.checksums(src_root, keys),
+                                    lambda: target.checksums(f"{dst_root}/{staging}", keys),
+                                )
+                            step.result = f"{human_size(done)} (direct)"
+                    staged += key_pairs
                     keys_copied = True
 
         if not stopped:

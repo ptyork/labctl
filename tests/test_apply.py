@@ -146,6 +146,11 @@ class FakeNode:
     def data_state(self, appdata: str, key: str) -> str:
         return self.states.get(key, "missing")
 
+    def seed_from_archive(
+        self, appdata: str, staging: str, pairs: list[tuple[str, str]]
+    ) -> dict[str, str]:
+        return dict(self.seeded_archives)
+
     def checksums(self, root: str, paths: list[str]) -> str:
         self._call(f"checksums {root} {' '.join(paths)}")
         return self.checksum_text
@@ -154,6 +159,7 @@ class FakeNode:
         pass
 
     states: dict[str, str] = {}
+    seeded_archives: dict[str, str] = {}
     checksum_text = "abc  heimdall/config.ini\n"
     sums_of: dict[str, str] = {}
 

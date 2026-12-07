@@ -191,3 +191,35 @@ def test_real_docker_helper_build_and_hashed_tar_transfer(tmp_path: Path) -> Non
         b"\x00\xff" * 4096
     )
     assert (dst / "staged" / "app" / "link").is_symlink()
+
+
+@needs_docker
+def test_real_docker_seed_from_archive_picks_newest_non_failed_and_preserves_resumed(
+    tmp_path: Path,
+) -> None:
+    """seed_from_archive clones the newest non-failed archive into staging without clobbering."""
+    from labctl.node import Node
+
+    local = Remote("local", local=True)
+    reset_ensured_helpers()
+    ensure_helper(local)
+
+    appdata = tmp_path / "appdata"
+    arch = appdata / ".labctl" / "archive"
+    (arch / "plexms-20261101-090000").mkdir(parents=True)
+    (arch / "plexms-20261101-090000" / "db.txt").write_text("old\n")
+    (arch / "plexms-20261201-100000").mkdir(parents=True)
+    (arch / "plexms-20261201-100000" / "db.txt").write_text("newest\n")
+    (arch / "plexms-failed-20261205-110000").mkdir(parents=True)
+    (arch / "plexms-failed-20261205-110000" / "db.txt").write_text("failed\n")
+
+    node = Node(local)
+    staging = ".labctl/incoming/sync-test"
+    seeded = node.seed_from_archive(str(appdata), staging, [("plexms", "plexms")])
+    assert seeded == {"plexms": "plexms-20261201-100000"}
+    assert (appdata / staging / "plexms" / "db.txt").read_text() == "newest\n"
+
+    # Re-running does not overwrite an existing resumed staging directory.
+    (appdata / staging / "plexms" / "db.txt").write_text("resumed\n")
+    assert node.seed_from_archive(str(appdata), staging, [("plexms", "plexms")]) == {}
+    assert (appdata / staging / "plexms" / "db.txt").read_text() == "resumed\n"
