@@ -540,7 +540,9 @@ def render_applied(applied: Applied, root: Path) -> None:
         done = f"Nothing to commit ({commit[:7]})"
     if published.tagged:
         done += ", tagged"
-    if published.push_error:
+    if published.push_skipped:
+        console.print(f"[green]✓[/] {done} (not pushed; --no-push)")
+    elif published.push_error:
         console.print(f"[green]✓[/] {done}")
         console.print(
             f"[yellow]![/] Not pushed ({escape(published.push_error)}). The next apply pushes; or "

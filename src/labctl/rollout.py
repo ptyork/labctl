@@ -14,7 +14,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from types import FrameType
 
 from rich.markup import escape
@@ -84,6 +84,7 @@ def roll_out(
     message: Callable[[], str] = lambda: "labctl apply",
     say: Callable[[str], None] = lambda line: None,
     progress: Progress | None = None,
+    push: bool = True,
 ) -> Applied:
     """
     Apply a plan to its nodes; everything is rolled back when a step fails.
@@ -130,7 +131,7 @@ def roll_out(
     options = planned.options
     remotes = {node: node_remote(node) for node in targets}
     by = f"{getpass.getuser()}@{socket.gethostname()}"
-    owner = f"{by} {datetime.now().isoformat(timespec='seconds')}"
+    owner = f"{by} {datetime.now(UTC).isoformat(timespec='seconds')}"
     locked: list[str] = []
     stuck = False  # locks stay if apply leaves nodes in an uncertain state
     tags: list[tuple[str, TagInfo]] = []
@@ -145,7 +146,7 @@ def roll_out(
                     f"HEAD moved from {planned.base[:7]} to {head[:7]} since the plan; "
                     "run apply again"
                 )
-            if repo.snapshot() != planned.tree:
+            if repo.snapshot(scope) != planned.tree:
                 raise ApplyError("The lab config changed since the plan; run apply again")
             with collect(settings, scope, secrets, None, repo, planned.tree, locked=True) as again:
                 if again.errors:
@@ -222,5 +223,7 @@ def roll_out(
                     say(f"[yellow]![/] {node}: could not unlock: {escape(str(exc))}")
     advanced = repo.advance(executor.commit, planned.base)
     committed = executor.commit != planned.base
-    published = publish_applied(repo, executor.commit, executor.stamp, tags, advanced, committed)
+    published = publish_applied(
+        repo, executor.commit, executor.stamp, tags, advanced, committed, push=push
+    )
     return Applied(published, repo.branch() or "HEAD", advanced)

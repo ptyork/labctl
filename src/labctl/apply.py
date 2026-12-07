@@ -55,7 +55,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -278,7 +278,7 @@ class Executor:
     say: Callable[[str], None]
     wait: int = 120  # seconds for services to come up
     replace_stale: bool = False  # archive data already at a migrate's target
-    when: datetime = field(default_factory=datetime.now)
+    when: datetime = field(default_factory=lambda: datetime.now(UTC))
     commit: str = ""  # the config repo's commit applied (named in each record)
     recorded: list[str] = field(default_factory=list)  # nodes whose record was written
     tree: str = ""  # the lab config's tree applied (named in archive sidecars)

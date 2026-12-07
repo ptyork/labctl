@@ -24,13 +24,13 @@ import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from git_wrap import CommandError, GitRepo, NotARepoError, StatusEntry
 
 from labctl import __version__
-from labctl.state import Dirs
+from labctl.state import Dirs, Scope
 
 TAG_PREFIX = "applied"
 _TAGS = f"refs/tags/{TAG_PREFIX}/*"
@@ -265,23 +265,54 @@ class ConfigRepo:
         with _errors("git commit"):
             return self.git.commit(message, list(paths) if paths else ["."])
 
-    def snapshot(self) -> str:
+    def snapshot(self, scope: Scope | None = None) -> str:
         """
         The working tree as it is now (less what git ignores), as a tree object.
 
         HEAD, the index and the working tree are untouched: this is what apply plans and ships, and
-        commits once it is applied.
+        commits once it is applied. When ``scope`` names specific nodes, uncommitted changes inside
+        other nodes' folders (``nodes/<other>/``) are left at HEAD so unfinished work on other
+        nodes is not committed.
+
+        Args:
+            scope (Scope | None):
+                Nodes included in the apply; None or ``scope.all`` snapshots the whole tree.
 
         Returns:
             str:
                 The tree's sha.
         """
+        excluded = self._excluded_node_paths(scope)
         with tempfile.TemporaryDirectory(prefix="labctl-index-") as tmp:
             env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
             with _errors("git write-tree"):
                 self.git.run("read-tree", "HEAD", env=env)
-                self.git.run("add", "-A", env=env)
+                if excluded:
+                    pathspecs = [".", *(f":(exclude){path}" for path in excluded)]
+                    self.git.run("add", "-A", "--", *pathspecs, env=env)
+                else:
+                    self.git.run("add", "-A", env=env)
                 return self.git.run("write-tree", env=env).stdout.strip()
+
+    def _excluded_node_paths(self, scope: Scope | None) -> list[str]:
+        """``nodes/<other>`` paths for nodes outside a partial ``scope`` (disk and HEAD)."""
+        if scope is None or not scope.named:
+            return []
+        names: set[str] = set()
+        nodes_dir = self.root / "nodes"
+        if nodes_dir.is_dir():
+            names.update(
+                entry.name
+                for entry in nodes_dir.iterdir()
+                if entry.is_dir() and not entry.name.startswith(("_", "."))
+            )
+        proc = self.git.run("ls-tree", "--name-only", "HEAD", "nodes/", check=False)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                name = line.strip().removeprefix("nodes/").rstrip("/")
+                if name and not name.startswith(("_", ".")):
+                    names.add(name)
+        return sorted(f"nodes/{name}" for name in names if name not in scope.named)
 
     def tree_of(self, rev: str) -> str:
         with _errors(f"git rev-parse {rev}"):
@@ -439,7 +470,7 @@ class ConfigRepo:
 
     def discard(self) -> str:
         """Stash every uncommitted change as ``labctl discard <timestamp>``; returns that name."""
-        name = f"labctl discard {datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        name = f"labctl discard {datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}"
         self.stash(name)
         return name
 
@@ -569,7 +600,7 @@ class ConfigRepo:
     def forget(self, node: str, dirs: Dirs) -> tuple[str, str | None]:
         """Tag the node retired on HEAD, its last dirs kept, without contacting it, and push
         the tag: (the tag, why it was not pushed or None)."""
-        now = datetime.now()
+        now = datetime.now(UTC)
         info = TagInfo(
             now.isoformat(timespec="seconds"),
             f"{getpass.getuser()}@{socket.gethostname()}",

@@ -15,7 +15,7 @@ import json
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from labctl.envfile import preview_env
 from labctl.layout import ARCHIVE_DIR, FILES_ARCHIVE, RECORD, SIDECAR
@@ -90,7 +90,7 @@ class Entry:
 
     @property
     def when(self) -> datetime:
-        return datetime.strptime(self.stamp, STAMP_FORMAT)
+        return datetime.strptime(self.stamp, STAMP_FORMAT).replace(tzinfo=UTC)
 
     @property
     def reason(self) -> str:
@@ -211,7 +211,12 @@ def select(
             What to delete. An entry in several groups goes only when all of them let it go,
             including groups ``services`` left out.
     """
-    cutoff = (now or datetime.now()) - older_than if older_than is not None else None
+    ref = (
+        now.replace(tzinfo=UTC)
+        if now is not None and now.tzinfo is None
+        else (now or datetime.now(UTC))
+    )
+    cutoff = ref - older_than if older_than is not None else None
     doomed: set[Entry] = set()
     spared: set[Entry] = set()
     for group in groups:
@@ -371,7 +376,7 @@ def prune_archive(archive: NodeArchive, doomed: Iterable[Entry]) -> None:
         NodeError:
             The node's apply lock is held, or a deletion failed.
     """
-    owner = f"labctl archive prune {datetime.now().isoformat(timespec='seconds')}"
+    owner = f"labctl archive prune {datetime.now(UTC).isoformat(timespec='seconds')}"
     delete_entries(Node(node_remote(archive.node)), archive, doomed, owner)
 
 

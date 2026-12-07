@@ -81,7 +81,12 @@ def plan_cmd(options: Options, detailed_exitcode: bool = False, **kwargs: Any) -
     "--message",
     "-m",
     metavar="MESSAGE",
-    help="Message for the commit made once applied (default: asked in a terminal, else generated).",
+    help="Message for the commit made once applied (default: generated).",
+)
+@click.option(
+    "--no-push",
+    is_flag=True,
+    help="Commit and tag locally without pushing to the remote.",
 )
 @DebugOptions().options
 def apply_cmd(
@@ -90,15 +95,17 @@ def apply_cmd(
     yes: bool = False,
     wait: int = 120,
     message: str | None = None,
+    no_push: bool = False,
     **kwargs: Any,
 ) -> None:
     """Plan, then make the nodes named, or 'all', match the lab config. Rolls back if it fails.
 
-    Applies the lab config as it is now, uncommitted changes included. Once everything is up, the
-    changes are committed (the only time labctl commits), each node is tagged
-    applied/<node>/<timestamp>, and the branch and tags are pushed.
+    Applies the lab config as it is now, uncommitted changes included (when specific nodes are
+    named, uncommitted changes inside other nodes' folders are left alone). Once everything is up,
+    the changes are committed (the only time labctl commits), each node is tagged
+    applied/<node>/<timestamp>, and the branch and tags are pushed (unless --no-push is given).
     """
-    _run(options, dry_run=dry_run, yes=yes, wait=wait, message=message)
+    _run(options, dry_run=dry_run, yes=yes, wait=wait, message=message, push=not no_push)
 
 
 def _run(
@@ -107,6 +114,7 @@ def _run(
     yes: bool = False,
     wait: int = 120,
     message: str | None = None,
+    push: bool = True,
 ) -> bool:
     """plan → (confirm) → lock → plan again → apply → commit → unlock → tag.
 
@@ -137,7 +145,7 @@ def _run(
             console.print(f"[green]✓[/] {caught_up.forwarded}")
         notices = branch_notices(repo, fetched)
         # apply pins the working tree as it is now: what it plans, ships, and commits once applied
-        tree = None if dry_run else repo.snapshot()
+        tree = None if dry_run else repo.snapshot(scope)
         with collect(settings, scope, secrets, prompt, repo, tree) as collected:
             ask = ask_restore if sys.stdin.isatty() and not (dry_run or yes) else None
             planned = _plan_and_render(collected, options, notices, ask)
@@ -153,7 +161,11 @@ def _run(
         if (planned.confirm or asked) and not yes:
             _confirm(planned.confirm)
         assert planned.tree is not None
-        default = default_message(repo, planned.base, planned.tree, options.nodes)
+        commit_msg = (
+            message.strip()
+            if message and message.strip()
+            else default_message(repo, planned.base, planned.tree, options.nodes)
+        )
         applied = roll_out(
             settings,
             scope,
@@ -162,9 +174,10 @@ def _run(
             targets,
             wait,
             repo,
-            lambda: _commit_message(default, message, ask=not yes),
+            lambda: commit_msg,
             console.print,
             Progress(console.print, console),
+            push=push,
         )
         render_applied(applied, repo.root)
         render_port_moves(planned.port_moves, "Published ports that changed")
@@ -178,35 +191,6 @@ def _run(
 def _ask_fast_forward(question: str, commits: str) -> bool:
     """Whether to fast-forward the lab config before planning (Esc: no)."""
     return bool(menu.confirm(escape(question), default=True, header=escape(commits)))
-
-
-def _commit_message(default: str, given: str | None, ask: bool) -> str:
-    """
-    The message for the commit of what was just applied.
-
-    Args:
-        default (str):
-            The message offered.
-        given (str | None):
-            The message given with ``-m``.
-        ask (bool):
-            Whether it may be asked in a terminal (not with ``--yes``).
-
-    Returns:
-        str:
-            ``-m``, else the answer in a terminal (Esc takes the default: it is applied either
-            way), else the default.
-    """
-    if given:
-        return given
-    if not (ask and sys.stdin.isatty()):
-        return default
-    answer = menu.edit_text(
-        "Enter commit message",
-        default,
-        validators=[lambda v: None if v.strip() else "A message is required"],
-    )
-    return (answer or default).strip()
 
 
 def _answer_conflicts(planned: Planned, terminal: bool) -> tuple[Planned, bool]:

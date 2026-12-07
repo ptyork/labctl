@@ -373,7 +373,7 @@ def collect(
             desired[node] = retired(node, last.info.dirs, work, values)
         nodes = sorted(desired)
         if tree is not None and any(wanted.env.new_node_vars for wanted in desired.values()):
-            tree = repo.snapshot()  # with the answers just written to node.env
+            tree = repo.snapshot(scope)  # with the answers just written to node.env
         result = Collected.of(desired)
         result.tree, result.base = tree, repo.head()
         for node in retiring:

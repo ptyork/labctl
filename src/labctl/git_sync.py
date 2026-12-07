@@ -177,6 +177,7 @@ class Published:
     untagged: tuple[tuple[str, str], ...] = ()
     remote: str | None = None
     push_error: str = ""
+    push_skipped: bool = False
 
 
 def publish_applied(
@@ -186,6 +187,7 @@ def publish_applied(
     tags: Sequence[tuple[str, TagInfo]],
     branch: bool,
     committed: bool,
+    push: bool = True,
 ) -> Published:
     """Tag each node recorded, then push the tags with the branch (when it holds the commit).
     Failures are returned, not raised: it is applied."""
@@ -197,13 +199,16 @@ def publish_applied(
             tagged += 1
         except RepoError as exc:
             untagged.append((node, str(exc)))
-    failed = repo.publish(branch)
     lines = next(iter(repo.subjects(f"{commit}^!")), "").splitlines() if committed else []
+    subject = lines[0] if lines else ""
+    if not push:
+        return Published(commit, committed, subject, tagged, tuple(untagged), push_skipped=True)
+    failed = repo.publish(branch)
     no_remote = failed == "no remote"
     return Published(
         commit,
         committed,
-        lines[0] if lines else "",
+        subject,
         tagged,
         tuple(untagged),
         None if no_remote else repo.remote(),

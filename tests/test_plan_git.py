@@ -368,3 +368,69 @@ def test_detailed_exitcode(
     monkeypatch.setattr(plan_module, "_plan_and_render", lambda *args, **kwargs: planned)
     code, output = run("plan", *(["--detailed-exitcode"] if flag else []))
     assert code == expected, output
+
+
+def test_partial_snapshot_leaves_other_nodes_uncommitted(
+    tmp_path: Path, make_repo: MakeRepo
+) -> None:
+    repo = make_repo(
+        tmp_path / "lab",
+        {
+            "apps/web.yml": "services: {}\n",
+            "nodes/_shared/common.env": "TZ=UTC\n",
+            "nodes/bill/docker-compose.yml": "services: {}\n",
+            "nodes/samwise/docker-compose.yml": "services: {}\n",
+            "nodes/old/docker-compose.yml": "services: {}\n",
+        },
+    )
+    head = repo.head()
+    # Changes across scoped node (bill), shared files, and out-of-scope nodes (samwise, old, new).
+    (repo.root / "nodes/bill/docker-compose.yml").write_text("services: {a: {image: nginx}}\n")
+    (repo.root / "apps/web.yml").write_text("services: {w: {image: nginx}}\n")
+    (repo.root / "nodes/samwise/docker-compose.yml").write_text("services: {wip: {image: bad}}\n")
+    (repo.root / "nodes/samwise/scratch.yml").write_text("wip\n")
+    (repo.root / "nodes/old/docker-compose.yml").unlink()
+    (repo.root / "nodes/old").rmdir()
+    (repo.root / "nodes/newbox").mkdir()
+    (repo.root / "nodes/newbox/docker-compose.yml").write_text("services: {}\n")
+
+    partial = repo.snapshot(Scope.build({"bill", "samwise", "old"}, ["bill"]))
+    changed = set(repo.changed_paths(head, partial))
+    assert changed == {"apps/web.yml", "nodes/bill/docker-compose.yml"}
+
+    commit = repo.commit_tree(partial, head, "apply bill")
+    assert repo.advance(commit, head)
+    # Out-of-scope changes stay untouched in the working tree as uncommitted WIP.
+    status = git(repo.root, "status", "--porcelain")
+    assert "nodes/bill/" not in status and "apps/web.yml" not in status
+    assert "nodes/samwise/docker-compose.yml" in status
+    assert "nodes/samwise/scratch.yml" in status
+    assert "nodes/old/docker-compose.yml" in status
+    assert "nodes/newbox/" in status
+
+
+def test_publish_applied_with_push_false_skips_remote_push(
+    behind: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = ConfigRepo.open(behind)
+    head = repo.head()
+    (behind / "local.yml").write_text("x\n")
+    made = git_sync.commit_applied(repo, repo.snapshot(), head, lambda: "local test")
+    advanced = repo.advance(made, head)
+    published = git_sync.publish_applied(
+        repo, made, "20261112-120000", [], advanced, True, push=False
+    )
+    assert published.push_skipped and published.remote is None and not published.push_error
+    # Remote still does not have the commit.
+    assert git(behind, "rev-parse", "origin/main") != made
+    render.render_applied(rollout.Applied(published, "main"), behind)
+    assert "(not pushed; --no-push)" in capsys.readouterr().out
+
+
+def test_executor_uses_utc_timestamps() -> None:
+    from datetime import UTC
+
+    from labctl.apply import Executor
+
+    ex = Executor(lambda _: None)
+    assert ex.when.tzinfo is UTC

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -25,7 +25,7 @@ from labctl.cli.commands import archive as commands
 
 FOLDER = "/d/app_data/.labctl/archive"
 FILES_FOLDER = "/d/.labctl/archive"
-NOW = datetime(2026, 11, 7, 12, 0, 0)
+NOW = datetime(2026, 11, 7, 12, 0, 0, tzinfo=UTC)
 
 
 def data(path: str, *mounts: tuple[str, str], reason: str = "removed") -> Entry:
@@ -68,7 +68,7 @@ def test_listing_parses_entries_their_sidecars_and_orphans() -> None:
 def test_an_entry_knows_its_stamp_and_name_also_nested() -> None:
     entry = data("fileflows/data-20261106-131306")
     assert (entry.name, entry.stamp) == ("fileflows/data", "20261106-131306")
-    assert entry.when == datetime(2026, 11, 6, 13, 13, 6)
+    assert entry.when == datetime(2026, 11, 6, 13, 13, 6, tzinfo=UTC)
 
 
 def test_groups_data_by_service_and_container_path_newest_first() -> None:
