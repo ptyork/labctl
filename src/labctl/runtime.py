@@ -37,6 +37,7 @@ Pure functions only; collect.py runs the commands.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from collections.abc import Collection, Iterable, Mapping
@@ -47,9 +48,10 @@ from typing import Any
 from labctl import docker
 from labctl.bundle import Desired
 from labctl.changes import network_changes
+from labctl.moves import same_node_pairs
 from labctl.planner import Migrate, Plan
 from labctl.remote import MARK
-from labctl.state import NodeState
+from labctl.state import NodeState, service_key
 
 # The listener section when the node has no `ss`.
 UNAVAILABLE = "-unavailable"
@@ -66,11 +68,30 @@ else echo "{UNAVAILABLE}"; fi"""
 
 _UP = frozenset({"running", "restarting", "paused"})
 _ANY_ADDRESS = frozenset({"", "0.0.0.0", "::", "*"})
+# On Linux, `::` is dual-stack by default (binds both IPv6 and IPv4); `0.0.0.0` is IPv4-only.
+_ANY_FAMILY = frozenset({"", "*", "::"})
 
 
 def is_any_address(host_ip: str) -> bool:
     """Whether a bound address means every address ("", 0.0.0.0, ::, *)."""
     return host_ip in _ANY_ADDRESS
+
+
+def _addr_family(host_ip: str) -> int | None:
+    """4 for IPv4, 6 for IPv6, None for empty/star/placeholder."""
+    if host_ip in _ANY_FAMILY:
+        return None
+    try:
+        return ipaddress.ip_address(host_ip).version
+    except ValueError:
+        return None
+
+
+def _norm_addr(host_ip: str) -> str:
+    try:
+        return str(ipaddress.ip_address(host_ip))
+    except ValueError:
+        return host_ip
 
 
 @dataclass(frozen=True, order=True)
@@ -80,11 +101,17 @@ class Port:
     host_ip: str = ""  # "" (or 0.0.0.0, ::, *): every address
 
     def clashes(self, other: Port) -> bool:
-        same = (self.protocol, self.port) == (other.protocol, other.port)
-        return same and (
+        if (self.protocol, self.port) != (other.protocol, other.port):
+            return False
+        if self.host_ip in _ANY_FAMILY or other.host_ip in _ANY_FAMILY:
+            return True
+        fam_a, fam_b = _addr_family(self.host_ip), _addr_family(other.host_ip)
+        if fam_a is not None and fam_b is not None and fam_a != fam_b:
+            return False
+        return (
             self.host_ip in _ANY_ADDRESS
             or other.host_ip in _ANY_ADDRESS
-            or self.host_ip == other.host_ip
+            or _norm_addr(self.host_ip) == _norm_addr(other.host_ip)
         )
 
     def __str__(self) -> str:
@@ -368,6 +395,15 @@ class NodeRuntime:
     stay_down: tuple[str, ...] = ()  # stopped services left stopped in stacks that come up
     # Projects up now with stopped containers: the services that run (undo starts only those).
     partly_up: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Stack-scoped view of defer/stay_down so duplicate service names across stacks don't collide.
+    defer_in: Mapping[str, tuple[str, ...]] = field(default_factory=dict, compare=False)
+    stay_down_in: Mapping[str, tuple[str, ...]] = field(default_factory=dict, compare=False)
+
+    def held_in(self, stack: str) -> frozenset[str]:
+        """Compose service names held back (deferred or left down) in ``stack``."""
+        deferred = self.defer_in.get(stack, ()) if self.defer_in else self.defer
+        down = self.stay_down_in.get(stack, ()) if self.stay_down_in else self.stay_down
+        return frozenset((*deferred, *down))
 
 
 @dataclass(frozen=True)
@@ -409,6 +445,15 @@ class Runtime:
         return tuple(str(network) for network in self.networks)
 
     def for_node(self, node: str) -> NodeRuntime:
+        defer_in: dict[str, set[str]] = {}
+        for defer in self.defers:
+            if defer.node == node:
+                defer_in.setdefault(defer.stack, set()).update(defer.services)
+        stay_down_in = {
+            stack.stack: stack.stay_down
+            for stack in self.stacks
+            if stack.node == node and stack.start and stack.stay_down
+        }
         return NodeRuntime(
             start=frozenset(
                 stack.stack for stack in self.stacks if stack.node == node and stack.start
@@ -435,6 +480,8 @@ class Runtime:
                 )
             ),
             partly_up=self.partly_up.get(node, {}),
+            defer_in={stack: tuple(sorted(svcs)) for stack, svcs in defer_in.items()},
+            stay_down_in=stay_down_in,
         )
 
 
@@ -519,7 +566,7 @@ def analyse(
             arriving = [
                 f"{prior.name} was up {prior.where}"
                 for s in names
-                if (prior := previous.get((node, s)))
+                if (prior := previous.get((node, service_key(stack, s))))
                 and prior.where
                 and prior.container
                 and prior.container.up
@@ -530,18 +577,19 @@ def analyse(
                 start, why = True, arriving[0]
             elif stack in state.stacks or mine:
                 start, why = False, "down"
-            elif any((node, s) not in previous for s in names):
+            elif any((node, service_key(stack, s)) not in previous for s in names):
                 start, why = True, "new"
             else:  # its services were all down where they ran
                 start, why = False, "down"
             stay_down: list[str] = []
             stopped_services: list[tuple[str, bool, str]] = []
             for s in names if start else ():
-                prior = previous.get((node, s))
+                key = service_key(stack, s)
+                prior = previous.get((node, key))
                 if prior is None or prior.container is None or prior.container.up:
                     continue
                 stopped = prior.container
-                policy = str(want.service_config(s).get("restart") or "no")
+                policy = str(want.service_config(key).get("restart") or "no")
                 was = stopped.stopped + (f" {prior.where}" if prior.where else "")
                 if _starts_again(policy, stopped):
                     if policy.startswith("on-failure"):
@@ -588,19 +636,18 @@ def analyse(
                 services,
                 in_repo,
                 tuple(file for file in found[0].files if file in gone),
-                _data_moved(want, found, in_repo),
+                _data_moved(want, project, found, in_repo),
             )
             if route(project, f"compose project {project} also runs from {down.working_dir}"):
                 take_down.append(down)
 
         # Containers in the way of a service, and ports held outside Docker.
         loose = [other for other in others if other.project not in foreign]
-        docker_ports = {
-            (port.protocol, port.port)
-            for container in here
-            if container.up
-            for port in container.ports
-        }
+        docker_ports: dict[tuple[str, int], list[Port]] = {}
+        for container in here:
+            if container.up:
+                for port in container.ports:
+                    docker_ports.setdefault((port.protocol, port.port), []).append(port)
         found_listeners = listeners.get(node)
         if found_listeners is None:
             no_port_check.append(node)
@@ -608,10 +655,14 @@ def analyse(
             listener
             for listener in found_listeners or ()
             if listener.process not in docker.PROCESSES
-            and (listener.port.protocol, listener.port.port) not in docker_ports
+            and not any(
+                dp.clashes(listener.port)
+                for dp in docker_ports.get((listener.port.protocol, listener.port.port), ())
+            )
         ]
-        for name, service in sorted(want.state.services.items()):
-            config = want.service_config(name)
+        for key, service in sorted(want.state.services.items()):
+            name = service.name
+            config = want.service_config(key)
             ports = published(config)
             for squatter in loose:
                 clashes: list[str] = []
@@ -641,7 +692,7 @@ def analyse(
                             Defer(
                                 node,
                                 service.stack,
-                                (name, *_dependents(want, name)),
+                                (name, *_dependents(want, key)),
                                 tuple(f"container {squatter.name} holds {p}" for p in held_ports),
                             )
                         )
@@ -653,7 +704,7 @@ def analyse(
             ]
             if holders and route(service.stack, f"{name}: {'; '.join(holders)}"):
                 defers.append(
-                    Defer(node, service.stack, (name, *_dependents(want, name)), tuple(holders))
+                    Defer(node, service.stack, (name, *_dependents(want, key)), tuple(holders))
                 )
 
         # A changed network is recreated; containers still attached to it (not of the stack that
@@ -670,6 +721,10 @@ def analyse(
             if attached and route(change.stack, message):
                 networks.append(NetworkInUse(node, change.name, change.stack, attached))
 
+    defer_counts: dict[tuple[str, str], int] = {}
+    for d in defers:
+        pair = (d.node, d.services[0])
+        defer_counts[pair] = defer_counts.get(pair, 0) + 1
     in_the_way = (
         *(Conflict(f"{d.node}/project/{d.project}", d.node, take_down=d) for d in take_down),
         *(
@@ -682,7 +737,16 @@ def analyse(
             )
             for (node, name), stop in sorted(stops.items())
         ),
-        *(Conflict(f"{d.node}/service/{d.services[0]}", d.node, defer=(d,)) for d in defers),
+        *(
+            Conflict(
+                f"{d.node}/service/{d.stack}/{d.services[0]}"
+                if defer_counts[(d.node, d.services[0])] > 1
+                else f"{d.node}/service/{d.services[0]}",
+                d.node,
+                defer=(d,),
+            )
+            for d in defers
+        ),
     )
     runtime = Runtime(
         stacks=tuple(stacks),
@@ -760,33 +824,59 @@ def _previous(
     plan: Plan,
     containers: Mapping[str, tuple[Container, ...]],
 ) -> dict[tuple[str, str], _Before]:
-    """(node, service) -> where it ran before, for every service the lab had: on the node, in its
-    stack or another, or on another node (migrated, or stateless and re-added). Services new to the
-    lab are not in it."""
+    """(node, service_key) -> where it ran before, for every service the lab had: on the node, in
+    its stack or another, or on another node (migrated, or stateless and re-added). Services new to
+    the lab are not in it."""
     found: dict[tuple[str, str], _Before] = {}
 
-    def there(node: str, service: str, where: str) -> _Before:
+    def there(node: str, key: str, where: str) -> _Before:
         state = recorded.get(node)
-        stack = state.services[service].stack if state else ""
+        svc = state.services[key] if state and key in state.services else None
+        stack = svc.stack if svc else ""
+        name = svc.name if svc else key
         container = next(
-            (c for c in containers.get(node, ()) if (c.project, c.service) == (stack, service)),
+            (c for c in containers.get(node, ()) if (c.project, c.service) == (stack, name)),
             None,
         )
-        return _Before(service, where, container)
+        return _Before(name, where, container)
+
+    same_node_old: dict[str, dict[str, str]] = {}
+    removed_on: dict[str, list[str]] = {}
+    for node in sorted(desired.keys() | recorded.keys()):
+        want = desired.get(node)
+        state = recorded.get(node)
+        if want is None or state is None:
+            if state is not None:
+                removed_on[node] = sorted(state.services)
+            continue
+        pairs = same_node_pairs(want.state, state)
+        same_node_old[node] = {new: old for old, new in pairs}
+        matched_old = {old for old, _ in pairs}
+        removed_on[node] = sorted(state.services.keys() - matched_old)
 
     for node, want in desired.items():
         state = recorded.get(node)
-        for name, service in want.state.services.items():
-            before = state.services.get(name) if state else None
-            if before is not None:
+        for key, service in want.state.services.items():
+            old_key = same_node_old.get(node, {}).get(key)
+            if old_key is not None and state is not None:
+                before = state.services[old_key]
                 where = "" if before.stack == service.stack else f"in {before.stack}"
-                found[(node, name)] = there(node, name, where)
+                found[(node, key)] = there(node, old_key, where)
                 continue
             for other in sorted(recorded):
                 had = recorded[other]
-                leaving = other in desired and name not in desired[other].state.services
-                if other != node and leaving and had is not None and name in had.services:
-                    found[(node, name)] = there(other, name, f"on {other}")
+                if other == node or had is None:
+                    continue
+                leaving = [
+                    other_key
+                    for other_key in removed_on.get(other, ())
+                    if had.services[other_key].name == service.name
+                ]
+                if leaving:
+                    pick = next(
+                        (k for k in leaving if had.services[k].stack == service.stack), leaving[0]
+                    )
+                    found[(node, key)] = there(other, pick, f"on {other}")
                     break
     for op in plan.operations:
         if isinstance(op, Migrate):
@@ -797,29 +887,30 @@ def _previous(
                 if source is not None and service in source.services
             ]
             sources.sort(key=lambda before: not (before.container and before.container.up))
-            for name in op.added if sources else ():
-                found.setdefault((op.target, name), sources[0])
+            for key in op.added if sources else ():
+                found.setdefault((op.target, key), sources[0])
     return found
 
 
-def _dependents(want: Desired, service: str) -> tuple[str, ...]:
-    """Services of the same stack that depend on ``service``, directly or not."""
-    stack = want.state.services[service].stack
+def _dependents(want: Desired, key: str) -> tuple[str, ...]:
+    """Compose service names in the same stack that depend on ``key``, directly or not."""
+    info = want.state.services[key]
+    stack = info.stack
     names = want.state.services_in(stack)
     found: list[str] = []
-    pending = [service]
+    pending = [info.name]
     while pending:
         current = pending.pop()
         for name in names:
-            depends = want.service_config(name).get("depends_on") or {}
-            if current in depends and name not in found and name != service:
+            depends = want.service_config(service_key(stack, name)).get("depends_on") or {}
+            if current in depends and name not in found and name != info.name:
                 found.append(name)
                 pending.append(name)
     return tuple(found)
 
 
 def _data_moved(
-    want: Desired, found: Iterable[Container], in_repo: Collection[str]
+    want: Desired, project: str, found: Iterable[Container], in_repo: Collection[str]
 ) -> tuple[str, ...]:
     """Where a project from elsewhere mounts other host paths than the repo: data left there."""
     notes = []
@@ -828,7 +919,8 @@ def _data_moved(
             continue
         repo = {
             str(mount.get("target")): str(mount.get("source"))
-            for mount in want.service_config(container.service).get("volumes") or []
+            for mount in want.service_config(service_key(project, container.service)).get("volumes")
+            or []
             if mount.get("type") == "bind"
         }
         for target, source in container.binds:

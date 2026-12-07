@@ -19,8 +19,25 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
-from labctl.moves import FannedOut, Move, MoveConflict, MoveNotice, MovePlan, UnevenRename
-from labctl.state import NodeState, Scope, Service, is_volume, overlaps, under
+from labctl.moves import (
+    FannedOut,
+    Move,
+    MoveConflict,
+    MoveNotice,
+    MovePlan,
+    UnevenRename,
+    same_node_pairs,
+)
+from labctl.state import (
+    NodeState,
+    Scope,
+    Service,
+    is_volume,
+    overlaps,
+    service_name,
+    under,
+    volume_name,
+)
 
 ##############################################################################
 
@@ -52,10 +69,11 @@ class Remove:
 
 @dataclass(frozen=True)
 class Update:
-    """Same node, changed definition: redeploy in place."""
+    """Same node, changed definition (or moved to another stack): redeploy in place."""
 
     service: str
     node: str
+    old_service: str = ""  # when moved between stacks on the same node, its previous key
 
     @property
     def nodes(self) -> tuple[str, ...]:
@@ -261,6 +279,7 @@ def make_plan(
     groups = _data_groups(want, have)
     notices: list[NotMigrated] = []
     migrated_from: set[tuple[int, str]] = set()  # (group index, source node)
+    migrates: list[Migrate] = []
     for index, group in enumerate(groups):
         before = group.nodes(HAVE)
         after = group.nodes(WANT)
@@ -276,30 +295,42 @@ def make_plan(
 
         if source not in after and len(targets) == 1:
             target = targets[0]
-            if no_migrate & {*removed, *added[target]}:
+            if any(
+                s in no_migrate or service_name(s) in no_migrate for s in (*removed, *added[target])
+            ):
                 notices.append(
                     NotMigrated(group.keys, source, "no-migrate", _fresh(added), moved=movers)
                 )
                 continue
             names = aliases.get(source, {})
             renamed = tuple((key, names[key]) for key in group.keys if key in names)
-            migrate = Migrate(group.keys, source, target, removed, added[target], renamed)
-            absorbed = {(service, source) for service in removed} | {
-                (service, target) for service in added[target]
-            }
-            operations = [
-                op
-                for op in operations
-                if not (isinstance(op, Add | Remove) and (op.service, op.node) in absorbed)
-            ] + [migrate]
+            migrates.append(Migrate(group.keys, source, target, removed, added[target], renamed))
             migrated_from.add((index, source))
         elif targets:
             kept = group.services_on(WANT, source)
             reason = "fanout" if not kept else ("shared" if movers else "duplicate")
             notices.append(NotMigrated(group.keys, source, reason, _fresh(added), kept, movers))
 
+    merged = _merge_migrates(migrates)
+    absorbed = {(service, op.source) for op in merged for service in op.removed} | {
+        (service, op.target) for op in merged for service in op.added
+    }
+    operations = [
+        *[
+            op
+            for op in operations
+            if not (isinstance(op, Add | Remove) and (op.service, op.node) in absorbed)
+        ],
+        *merged,
+    ]
+
     notices += _unlinked_duplicates(want, have, notices)
-    operations = _with_archives(operations, groups, migrated_from, aliases)
+    external_volumes = {
+        node: frozenset(v.name for v in state.volumes.values() if v.external)
+        for node, state in recorded.items()
+        if state is not None
+    }
+    operations = _with_archives(operations, groups, migrated_from, aliases, external_volumes)
 
     # Only the nodes named change. A migrate needs both of its nodes: with one left out it is a
     # problem, never half done.
@@ -359,27 +390,45 @@ def _unlinked_duplicates(
             data, on another.
     """
     said = {(n.source, fresh) for n in noticed for fresh in n.fresh}
+    matched_want: dict[str, set[str]] = {
+        node: {
+            new
+            for _, new in same_node_pairs(
+                NodeState(node, services), NodeState(node, have.get(node, {}))
+            )
+        }
+        for node, services in want.items()
+    }
     found = []
     for node, services in sorted(want.items()):
-        for name, service in sorted(services.items()):
-            if name in have.get(node, {}) or not service.mounts:
+        for key, service in sorted(services.items()):
+            if key in matched_want.get(node, set()) or not service.mounts:
                 continue
             for other in sorted(have):
-                running = have[other].get(name)
-                if other == node or running is None or name not in want.get(other, {}):
+                if other == node:
                     continue
-                theirs = dict(running.mounts)
-                keys = sorted(
-                    {
-                        theirs[path]
-                        for path, key in service.mounts
-                        if path in theirs and theirs[path] != key
-                    }
-                )
-                if keys and (other, (name, node)) not in said:
-                    found.append(
-                        NotMigrated(tuple(keys), other, "duplicate", ((name, node),), kept=(name,))
+                other_want = want.get(other, {})
+                for other_key, running in sorted(have[other].items()):
+                    if other_key not in other_want or running.name != service.name:
+                        continue
+                    theirs = dict(running.mounts)
+                    keys = sorted(
+                        {
+                            theirs[path]
+                            for path, data_key in service.mounts
+                            if path in theirs and theirs[path] != data_key
+                        }
                     )
+                    if keys and (other, (key, node)) not in said:
+                        found.append(
+                            NotMigrated(
+                                tuple(keys),
+                                other,
+                                "duplicate",
+                                ((key, node),),
+                                kept=(other_key,),
+                            )
+                        )
     return found
 
 
@@ -426,15 +475,20 @@ def _per_service(
     for node in sorted(want.keys() | have.keys()):
         wanted = want.get(node, {})
         current = have.get(node, {})
-        for name in sorted(wanted.keys() | current.keys()):
-            if name not in current:
-                operations.append(Add(name, node))
-            elif name not in wanted:
-                operations.append(Remove(name, node))
-            elif wanted[name].fingerprint != current[name].fingerprint:
-                operations.append(Update(name, node))
+        pairs = same_node_pairs(NodeState(node, wanted), NodeState(node, current))
+        matched_old = {old for old, _ in pairs}
+        matched_new = {new for _, new in pairs}
+        for old_key, new_key in pairs:
+            if old_key != new_key:
+                operations.append(Update(new_key, node, old_service=old_key))
+            elif wanted[new_key].fingerprint != current[old_key].fingerprint:
+                operations.append(Update(new_key, node))
             else:
-                unchanged.append((name, node))
+                unchanged.append((new_key, node))
+        for key in sorted(wanted.keys() - matched_new):
+            operations.append(Add(key, node))
+        for key in sorted(current.keys() - matched_old):
+            operations.append(Remove(key, node))
     return operations, unchanged
 
 
@@ -443,17 +497,20 @@ def _with_archives(
     groups: list[_Group],
     migrated_from: set[tuple[int, str]],
     aliases: Mapping[str, Mapping[str, str]],
+    external_volumes: Mapping[str, frozenset[str]] = {},
 ) -> list[Operation]:
     """Attach archiving to removes whose data no service on that node uses any more.
 
     One remove per (data group, node) carries the archive; data still used on the node, or moving
-    away as part of a migrate, is left alone. Archived paths use the node's own names (``aliases``
-    maps a renamed service's keys back to them).
+    away as part of a migrate, or an ``external: true`` volume, is left alone. Archived paths use
+    the node's own names (``aliases`` maps a renamed service's keys back to them).
     """
     claimed: set[tuple[int, str]] = set()
     result: list[Operation] = []
     for op in sorted(operations, key=_op_order):
         if isinstance(op, Remove):
+            ext = external_volumes.get(op.node, frozenset())
+            collected: list[str] = list(op.archive)
             for index, group in enumerate(groups):
                 if (HAVE, op.node, op.service) not in group.members:
                     continue
@@ -463,10 +520,47 @@ def _with_archives(
                     continue
                 claimed.add(key)
                 names = aliases.get(op.node, {})
-                paths = archived_keys(names.get(key, key) for key in group.keys_on(HAVE, op.node))
-                op = Remove(op.service, op.node, (*op.archive, *paths))
+                for k in group.keys_on(HAVE, op.node):
+                    source_key = names.get(k, k)
+                    if is_volume(source_key) and volume_name(source_key) in ext:
+                        continue
+                    collected.append(source_key)
+            if collected:
+                op = Remove(op.service, op.node, archived_keys(collected))
         result.append(op)
     return result
+
+
+def _merge_migrates(migrates: list[Migrate]) -> list[Migrate]:
+    """Combine migrates between the same (source, target) that share any removed or added service
+    (e.g. one service mounting two separate private folders) into a single Migrate."""
+    merged: list[Migrate] = []
+    for op in migrates:
+        touching = [
+            i
+            for i, prev in enumerate(merged)
+            if (prev.source, prev.target) == (op.source, op.target)
+            and (
+                set(prev.removed).intersection(op.removed) or set(prev.added).intersection(op.added)
+            )
+        ]
+        if not touching:
+            merged.append(op)
+            continue
+        group = [merged[i] for i in touching] + [op]
+        for i in reversed(touching):
+            merged.pop(i)
+        merged.append(
+            Migrate(
+                data=tuple(sorted({k for m in group for k in m.data})),
+                source=op.source,
+                target=op.target,
+                removed=tuple(sorted({s for m in group for s in m.removed})),
+                added=tuple(sorted({s for m in group for s in m.added})),
+                renamed=tuple(sorted({pair for m in group for pair in m.renamed})),
+            )
+        )
+    return merged
 
 
 def _op_order(op: Operation) -> tuple[str, str]:
@@ -519,9 +613,10 @@ class _Group:
 def _data_groups(
     want: Mapping[str, Mapping[str, Service]], have: Mapping[str, Mapping[str, Service]]
 ) -> list[_Group]:
-    """Connected components of data keys: keys of one service, and overlapping paths, belong
-    together.
+    """Connected components of overlapping data keys.
 
+    Keys are grouped only when their paths overlap/nest (or are identical volumes), never
+    transitively across unrelated private mounts of services that happen to share one folder.
     Keys are node-independent (paths relative to each node's managed root), so the same data on
     two nodes, or on both sides of the diff, lands in the same group.
     """
@@ -545,7 +640,7 @@ def _data_groups(
                 if keys:
                     occurrences.append(((tag, node, name), keys))
                     for key in keys:
-                        union(key, keys[0])
+                        find(key)
 
     all_keys = sorted(parent)
     for i, a in enumerate(all_keys):
@@ -558,9 +653,13 @@ def _data_groups(
         group = groups.setdefault(find(key), _Group(keys=()))
         group.keys = (*group.keys, key)
     for member, keys in occurrences:
-        group = groups[find(keys[0])]
-        group.members.add(member)
-        group.member_keys[member] = keys
+        by_root: dict[str, list[str]] = {}
+        for key in keys:
+            by_root.setdefault(find(key), []).append(key)
+        for root, member_group_keys in by_root.items():
+            group = groups[root]
+            group.members.add(member)
+            group.member_keys[member] = tuple(member_group_keys)
     return sorted(groups.values(), key=lambda g: g.keys)
 
 

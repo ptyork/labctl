@@ -52,7 +52,8 @@ from labctl.bundle import (
     Desired,
     Location,
     find_stacks,
-    include_paths,
+    manifest,
+    referenced_paths,
     resolve_desired,
     resolve_stacks,
     retired,
@@ -111,7 +112,11 @@ echo "{MARK} missing"
     if [ -n "$file" ] && [ ! -e "$file" ]; then printf '%s\\n' "$file"; fi
   done
 cd "$home" 2>/dev/null || {{ echo "{MARK} nohome"; exit 0; }}
-echo "{MARK} applied"; cat {RECORD} 2>/dev/null && echo
+if [ -e {RECORD} ]; then
+  if [ -s {RECORD} ]; then echo "{MARK} applied"; cat {RECORD} 2>/dev/null && echo
+  else echo "{MARK} applied-empty"
+  fi
+fi
 hashed=/
 while [ $# -gt 0 ] && [ "$1" != -- ]; do hashed="$hashed$1/"; shift; done
 [ $# -gt 0 ] && shift
@@ -171,18 +176,29 @@ class Record:
         }
 
     @classmethod
-    def from_json(cls, data: Mapping[str, Any]) -> Record:
+    def from_json(cls, data: object) -> Record:
+        if not isinstance(data, Mapping):
+            raise ComposeError(f"invalid {RECORD}: expected a JSON object")
         if data.get("version") != RECORD_VERSION:
             raise ComposeError(f"unsupported {RECORD} version {data.get('version')}")
-        return cls(
-            data["applied_at"],
-            Dirs(data["deploy_dir"], data["appdata_dir"]),
-            tuple(Stack(name, tuple(files)) for name, files in data["stacks"].items()),
-            data["manifest"],
-            data["commit"],
-            data["tag"],
-            data["node"],
-        )
+        try:
+            stacks_raw = data["stacks"]
+            if not isinstance(stacks_raw, Mapping):
+                raise TypeError("stacks must be a mapping")
+            manifest_raw = data["manifest"]
+            if not isinstance(manifest_raw, Mapping):
+                raise TypeError("manifest must be a mapping")
+            return cls(
+                str(data["applied_at"]),
+                Dirs(str(data["deploy_dir"]), str(data["appdata_dir"])),
+                tuple(Stack(str(name), tuple(files)) for name, files in stacks_raw.items()),
+                {str(k): str(v) for k, v in manifest_raw.items()},
+                str(data["commit"]),
+                str(data["tag"]),
+                str(data["node"]),
+            )
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ComposeError(f"invalid {RECORD}: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -751,7 +767,15 @@ def parse_node_output(output: str, deploy_dir: str) -> OnNode:
             listeners=listeners,
             missing=missing,
         )
+    if "applied-empty" in parts:
+        raise ComposeError(f"invalid {RECORD}: file is empty")
     applied_text = "\n".join(parts.get("applied", [])).strip()
+    applied: Record | None = None
+    if applied_text:
+        try:
+            applied = Record.from_json(json.loads(applied_text))
+        except json.JSONDecodeError as exc:
+            raise ComposeError(f"invalid {RECORD}: {exc}") from exc
     names: dict[str, str] = {}
     for line in parts.get("names", []):
         if line.strip():
@@ -763,10 +787,14 @@ def parse_node_output(output: str, deploy_dir: str) -> OnNode:
             digest, path = line.split(maxsplit=1)
             files[path.removeprefix("./")] = digest
     projects_text = "\n".join(parts.get("projects", [])).strip()
+    try:
+        projects_raw = json.loads(projects_text) if projects_text else []
+    except json.JSONDecodeError as exc:
+        raise ComposeError(f"cannot parse compose projects JSON: {exc}") from exc
     return OnNode(
-        applied=Record.from_json(json.loads(applied_text)) if applied_text else None,
+        applied=applied,
         files=files,
-        projects=projects_in(json.loads(projects_text) if projects_text else [], deploy_dir),
+        projects=projects_in(projects_raw, deploy_dir),
         lock=lock,
         pointer=pointer,
         names=names,
@@ -818,30 +846,41 @@ def fetch_stack_files(
 ) -> None:
     """Download into ``folder`` what compose needs to resolve the node's stacks: the names the
     bundle has or apply wrote, top-level compose and env files, the folders that stacks with
-    containers run from, and the folders top-level compose files include."""
+    containers run from, and the files/folders compose files reference (includes, extends,
+    env_file, configs, secrets, build contexts)."""
     kinds = {name: kind for name, kind in on_node.names.items() if kind != "data"}
     managed = set(top_level(on_node.applied.manifest)) if on_node.applied else set()
-    first = {
+    downloaded = {
         name
         for name, kind in kinds.items()
         if name in bundle_names or name in managed or compose_may_need(name, kind)
     }
-    first |= {path.split("/", 1)[0] for files in on_node.projects.values() for path in files}
-    first &= kinds.keys()
+    downloaded |= {path.split("/", 1)[0] for files in on_node.projects.values() for path in files}
+    downloaded &= kinds.keys()
     folder.mkdir(parents=True)
-    if first:
-        remote.download(deploy_dir, sorted(first), folder)
-    included: set[str] = set()
-    for name in first:
-        if kinds[name] == "file" and name.endswith((".yml", ".yaml")):
-            text = (folder / name).read_text(encoding="utf-8", errors="replace")
-            for entry in include_paths(text):
-                parts = PurePosixPath(posixpath.normpath(entry)).parts
-                if parts and parts[0] not in ("/", ".."):
-                    included.add(parts[0])
-    second = (included & kinds.keys()) - first
-    if second:
-        remote.download(deploy_dir, sorted(second), folder)
+    if downloaded:
+        remote.download(deploy_dir, sorted(downloaded), folder)
+    scanned: set[Path] = set()
+    while True:
+        more: set[str] = set()
+        for yml in sorted(folder.rglob("*")):
+            if yml in scanned or not yml.is_file() or not yml.name.endswith((".yml", ".yaml")):
+                continue
+            scanned.add(yml)
+            rel_dir = posixpath.dirname(yml.relative_to(folder).as_posix())
+            text = yml.read_text(encoding="utf-8", errors="replace")
+            for entry in referenced_paths(text):
+                if "$" in entry or entry.startswith("/"):
+                    continue
+                target = posixpath.normpath(posixpath.join(rel_dir, entry))
+                parts = PurePosixPath(target).parts
+                if parts and parts[0] not in ("/", "..", "."):
+                    more.add(parts[0])
+        needed = (more & kinds.keys()) - downloaded
+        if not needed:
+            break
+        remote.download(deploy_dir, sorted(needed), folder)
+        downloaded |= needed
 
 
 def current_state(
@@ -882,7 +921,14 @@ def current_state(
         if all((folder / path).is_file() for path in paths):
             stacks.append(Stack(name, paths))
     resolved = resolve_stacks(location, stacks, dirs.deploy_dir)
-    return reduce_stacks(node, resolved, dirs.appdata_dir, running=projects.keys())
+    return reduce_stacks(
+        node,
+        resolved,
+        dirs.appdata_dir,
+        running=projects.keys(),
+        deploy_dir=dirs.deploy_dir,
+        files=manifest(folder),
+    )
 
 
 #############################################################################

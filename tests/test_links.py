@@ -13,8 +13,8 @@ BACKUP = {"backup": {"volumes_from": ["container:homelab-a-db-1:ro", "service:ot
 
 def test_names_and_links() -> None:
     assert container_names(desired("a", {"homelab-a": {"db": {}, **VPN}})) == {
-        "homelab-a-db-1": "db",
-        "gluetun": "gluetun",
+        "homelab-a-db-1": "homelab-a/db",
+        "gluetun": "homelab-a/gluetun",
     }
     assert links(TORRENT["transmission"]) == [("gluetun", "network_mode")]
     assert links(BACKUP["backup"]) == [("homelab-a-db-1", "volumes_from")]

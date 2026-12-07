@@ -24,7 +24,7 @@ from pathlib import PurePosixPath
 from labctl.layout import ARCHIVE_DIR
 from labctl.planner import Add, Plan, Restore
 from labctl.remote import Remote, RemoteError
-from labctl.state import NodeState, is_volume, under
+from labctl.state import NodeState, is_volume, service_name, under
 from labctl.text import human_size, plural
 
 # $1: APPDATA_DIR. Each sidecar whose entry is still there: entry, size, then the JSON on one line.
@@ -140,13 +140,13 @@ def copies_for(
     if wanted is None or not wanted.stateful:
         return []
     want = dict(wanted.mounts)  # container path -> data key
-    groups: dict[tuple[str, str], list[tuple[Archived, str]]] = {}
+    groups: dict[tuple[str, str], list[tuple[Archived, str, bool]]] = {}
     for item in archived:
         if item.reason == "failed":
             continue
         mounts = item.data.get("mounts")
         for mount in mounts if isinstance(mounts, list) else []:
-            if not isinstance(mount, dict) or mount.get("service") != service:
+            if not isinstance(mount, dict) or mount.get("service") != wanted.name:
                 continue
             target = str(mount.get("target", ""))
             if target not in want:
@@ -155,28 +155,34 @@ def copies_for(
                 str(item.data.get("key", "")), str(mount.get("key", "")), want[target]
             )
             if key is not None:
-                groups.setdefault((item.node, item.stamp), []).append((item, key))
-    copies = []
+                same_stack = bool(wanted.stack and mount.get("stack") == wanted.stack)
+                groups.setdefault((item.node, item.stamp), []).append((item, key, same_stack))
+    copies: list[tuple[bool, Copy]] = []
     for (source, stamp), pairs in groups.items():
-        entries = sorted({(item.entry, key) for item, key in pairs})
+        entries = sorted({(item.entry, key) for item, key, _ in pairs})
         if len({entry for entry, _ in entries}) != len(entries):
             continue  # one entry would go to two places
-        items = {item.entry: item for item, _ in pairs}
+        items = {item.entry: item for item, _, _ in pairs}
         sizes = [item.size for item in items.values()]
         first = next(iter(items.values()))
+        same_stack = any(flag for _, _, flag in pairs)
         copies.append(
-            Copy(
-                source,
-                stamp,
-                first.reason,
-                first.root,
-                tuple(entries),
-                sum(size for size in sizes if size is not None)
-                if any(size is not None for size in sizes)
-                else None,
+            (
+                same_stack,
+                Copy(
+                    source,
+                    stamp,
+                    first.reason,
+                    first.root,
+                    tuple(entries),
+                    sum(size for size in sizes if size is not None)
+                    if any(size is not None for size in sizes)
+                    else None,
+                ),
             )
         )
-    return sorted(copies, key=lambda c: (c.stamp, c.source != node), reverse=True)
+    copies.sort(key=lambda pair: (pair[0], pair[1].stamp, pair[1].source != node), reverse=True)
+    return [copy for _, copy in copies]
 
 
 def restored_key(entry_key: str, mount_key: str, wanted: str) -> str | None:
@@ -244,22 +250,25 @@ def plan_restores(
     for op in plan.operations:
         if not isinstance(op, Add):
             continue
+        short = service_name(op.service)
         copies = copies_for(op.node, op.service, desired[op.node], archived)
         if not copies:
-            if op.service in picks:
+            if op.service in picks or short in picks:
                 errors.append(f"--restore {op.service}: no archived copy of its data")
             continue
         name = f"{op.service} on {op.node}"
+        picked = picks.get(op.service) or picks.get(short) or ""
+        explicit = op.service in picks or short in picks
         copy: Copy | None
-        if op.service in fresh:
+        if op.service in fresh or short in fresh:
             copy = None
-        elif picks.get(op.service):
-            copy = next((copy for copy in copies if copy.stamp == picks[op.service]), None)
+        elif picked:
+            copy = next((copy for copy in copies if copy.stamp == picked), None)
             if copy is None:
                 stamps = ", ".join(copy.stamp for copy in copies)
-                errors.append(f"--restore {op.service}@{picks[op.service]}: copies: {stamps}")
+                errors.append(f"--restore {op.service}@{picked}: copies: {stamps}")
                 continue
-        elif ask is not None and op.service not in picks:
+        elif ask is not None and not explicit:
             copy = ask(op.service, op.node, copies)
         else:
             copy = copies[0]

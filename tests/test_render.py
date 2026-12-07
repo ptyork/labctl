@@ -63,7 +63,7 @@ def test_stacks_list_what_changes_under_the_stack_it_ends_up_in(shown: Console) 
     )
     bilbo = NodeView(Desired("bilbo", Path(), ENV, {}, after, {}), before)
     collected = Collected({"bilbo": bilbo}, Scope.build({"bilbo"}, ["bilbo"]))
-    plan = Plan(operations=(Update("npm", "bilbo"),))
+    plan = Plan(operations=(Update("homelab-bilbo/npm", "bilbo", old_service="docker/npm"),))
     render.render_stacks(plan, collected, render.Runtime(), set(), {}, verbose=False)
     assert shown.export_text() == (
         "\nStacks\n"

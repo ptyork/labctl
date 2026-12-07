@@ -122,7 +122,7 @@ def test_the_read_script_lists_everything_but_data(tmp_path: Path) -> None:
         "stack.yml": "name: old\n",
         "old/notes.txt": "hi\n",
         "app_data/plex/db": "data\n",
-        ".labctl/applied.json": "",
+        ".labctl/applied.json": json.dumps(RECORD_DOC.to_json()),
         ".labctl/managed": "docker-compose.yml\n",
     }.items():
         (home / path).parent.mkdir(parents=True, exist_ok=True)
@@ -154,18 +154,23 @@ def test_the_read_script_lists_everything_but_data(tmp_path: Path) -> None:
 
 
 def test_a_service_in_two_stacks_belongs_to_the_one_that_runs() -> None:
-    def config(name: str) -> tuple[Stack, dict[str, Any]]:
-        return Stack(name, (f"{name}.yml",)), {"services": {"dozzle": {"image": "dozzle"}}}
+    def config(name: str, image: str = "dozzle") -> tuple[Stack, dict[str, Any]]:
+        return Stack(name, (f"{name}.yml",)), {"services": {"dozzle": {"image": image}}}
 
     resolved = [config("homelab-cirdan"), config("stack1")]
     state = reduce_stacks("cirdan", resolved, APPDATA, running={"stack1"})
-    assert state.services["dozzle"].stack == "stack1"
+    assert list(state.services) == ["stack1/dozzle"]
     assert set(state.stacks) == {"homelab-cirdan", "stack1"}
     state = reduce_stacks("cirdan", resolved, APPDATA, running={"homelab-cirdan"})
-    assert state.services["dozzle"].stack == "homelab-cirdan"
+    assert list(state.services) == ["homelab-cirdan/dozzle"]
+    # Two distinct stacks both running, both stopped, or desired (running=None) coexist.
     for running in (set(), {"homelab-cirdan", "stack1"}, None):
-        with pytest.raises(ComposeError, match="is in two stacks"):
-            reduce_stacks("cirdan", resolved, APPDATA, running=running)
+        both = reduce_stacks("cirdan", resolved, APPDATA, running=running)
+        assert sorted(both.services) == ["homelab-cirdan/dozzle", "stack1/dozzle"]
+    # Distinct services sharing a name (e.g. two postgres stacks) stay separate even if one is down.
+    distinct = [config("immich", "postgres:16"), config("paperless", "postgres:15")]
+    kept = reduce_stacks("cirdan", distinct, APPDATA, running={"immich"})
+    assert sorted(kept.services) == ["immich/dozzle", "paperless/dozzle"]
 
 
 def test_record_round_trip() -> None:
@@ -506,9 +511,9 @@ def test_every_stack_file_in_deploy_dir_is_a_stack(settings: Settings, tmp_path:
         Dirs(HOME, APPDATA),
         {"homelab-cirdan-stack1": ("stack.yml",)},
     )
-    assert {name: s.stack for name, s in state.services.items()} == {
-        "dozzle": "homelab-cirdan-stack1",
-        "fileflows": "homelab-cirdan-stack2",
+    assert {key: s.stack for key, s in state.services.items()} == {
+        "homelab-cirdan-stack1/dozzle": "homelab-cirdan-stack1",
+        "homelab-cirdan-stack2/fileflows": "homelab-cirdan-stack2",
     }
     assert set(state.stacks) == {"homelab-cirdan-stack1", "homelab-cirdan-stack2"}
 
@@ -620,3 +625,57 @@ def test_nothing_there_for_a_node_being_retired() -> None:
     assert not _nothing_there(NodeRead("x", files, state=NodeState.of("x")))
     running = NodeState.of("x", Service("plex"))
     assert not _nothing_there(NodeRead("x", data_only, state=running))
+
+
+def test_fetch_stack_files_downloads_configs_secrets_env_and_build_refs(tmp_path: Path) -> None:
+    from labctl.collect import fetch_stack_files
+
+    remote_dir = tmp_path / "remote"
+    write_tree(
+        remote_dir,
+        {
+            "docker-compose.yml": (
+                "services:\n"
+                "  web:\n"
+                "    build: ./web\n"
+                "    env_file: [env/web.env]\n"
+                "configs:\n"
+                "  c: {file: conf/app.conf}\n"
+                "secrets:\n"
+                "  s: {file: sec/token.txt}\n"
+            ),
+            "web/Dockerfile": "FROM alpine\n",
+            "env/web.env": "A=1\n",
+            "conf/app.conf": "hi\n",
+            "sec/token.txt": "tok\n",
+            "unused/foo.txt": "skip\n",
+        },
+    )
+    on_node = OnNode(
+        None,
+        {},
+        names={
+            "docker-compose.yml": "file",
+            "web": "dir",
+            "env": "dir",
+            "conf": "dir",
+            "sec": "dir",
+            "unused": "dir",
+        },
+    )
+    dest = tmp_path / "local"
+    fetch_stack_files(Remote("local", local=True), str(remote_dir), on_node, (), dest)
+    assert (dest / "web" / "Dockerfile").is_file()
+    assert (dest / "env" / "web.env").is_file()
+    assert (dest / "conf" / "app.conf").is_file()
+    assert (dest / "sec" / "token.txt").is_file()
+    assert not (dest / "unused").exists()
+
+
+def test_corrupt_or_empty_applied_json_raises_compose_error() -> None:
+    with pytest.raises(ComposeError, match="file is empty"):
+        parse_node_output(f"{MARK} applied-empty\n", HOME)
+    with pytest.raises(ComposeError, match="invalid .labctl/applied.json"):
+        parse_node_output(f"{MARK} applied\n{{not json\n", HOME)
+    with pytest.raises(ComposeError, match="invalid .labctl/applied.json"):
+        Record.from_json({"version": 2})

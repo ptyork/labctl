@@ -241,7 +241,9 @@ def test_a_service_that_was_up_brings_its_new_stack_up() -> None:
     }
     # A migrate whose service is renamed on the way.
     want["aragorn"] = desired("aragorn", {"apps": {"dash": {}}})
-    plan = Plan(operations=(Migrate(("x",), "cirdan", "aragorn", ("organizr",), ("dash",)),))
+    plan = Plan(
+        operations=(Migrate(("x",), "cirdan", "aragorn", ("old/organizr",), ("apps/dash",)),)
+    )
     assert starts(run(want, have, containers, plan=plan))["apps"] == (
         True,
         "organizr was up on cirdan",
@@ -443,3 +445,24 @@ def test_a_changed_network_with_other_stacks_attached_blocks_apply() -> None:
 def test_containers_list_their_networks() -> None:
     (c,) = parse_containers([row("a", networks={"proxy": {}, "bridge": {}})], HOME)
     assert c.networks == ("bridge", "proxy")
+
+
+def test_duplicate_service_names_across_stacks_defer_independently() -> None:
+    """Two stacks on one node both have a `postgres` service; only the one whose port is held
+    is held back via NodeRuntime.held_in()."""
+    want = {
+        "cirdan": desired(
+            "cirdan",
+            {
+                "stack1": {"postgres": {"ports": [{"published": "5432", "target": 5432}]}},
+                "stack2": {"postgres": {"ports": [{"published": "5433", "target": 5432}]}},
+            },
+        )
+    }
+    have = {"cirdan": recorded("cirdan", {"stack1": ["postgres"]})}
+    containers = {"cirdan": (ours("stack1", service="postgres"),)}
+    listeners = {"cirdan": (Listener(Port("tcp", 5433), "postgres"),)}
+    runtime = run(want, have, containers, listeners, answers=DEFER_ALL)
+    node_rt = runtime.for_node("cirdan")
+    assert node_rt.held_in("stack1") == frozenset()
+    assert node_rt.held_in("stack2") == frozenset({"postgres"})

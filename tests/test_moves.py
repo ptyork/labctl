@@ -401,3 +401,155 @@ def test_a_volume_leaving_for_two_nodes_is_a_fan_out_not_a_conflict() -> None:
         Add("pg", "bilbo"),
         Add("pg", "cirdan"),
     }
+
+
+def _stacked(stack: str, name: str, fp: str = "x", **mounts: str) -> Service:
+    pairs = tuple((f"/{t.replace('_', '/')}", key) for t, key in mounts.items())
+    keys = list(dict.fromkeys(key for _, key in pairs))
+    return Service(
+        name,
+        data_paths=tuple(k for k in keys if not is_volume(k)),
+        volumes=tuple(volume_name(k) for k in keys if is_volume(k)),
+        fingerprint=fp,
+        mounts=pairs,
+        stack=stack,
+    )
+
+
+def test_challenge_case_migrates_to_new_stack_alongside_existing_postgres_binds() -> None:
+    """bilbo has immich+postgres; cirdan has paperless+postgres. Removing immich+postgres from
+    bilbo and adding homelab-cirdan2 with immich+postgres migrates immich's data cleanly while
+    leaving paperless's postgres untouched."""
+    have = states(
+        bilbo=[
+            _stacked("homelab-bilbo", "immich", library="immich/library"),
+            _stacked("homelab-bilbo", "postgres", pgdata="immich/pgdata"),
+        ],
+        cirdan=[
+            _stacked("homelab-cirdan", "paperless", data="paperless/data"),
+            _stacked("homelab-cirdan", "postgres", pgdata="paperless/pgdata"),
+        ],
+    )
+    want = states(
+        bilbo=[],
+        cirdan=[
+            _stacked("homelab-cirdan", "paperless", data="paperless/data"),
+            _stacked("homelab-cirdan", "postgres", pgdata="paperless/pgdata"),
+            _stacked("homelab-cirdan2", "immich", library="immich/library"),
+            _stacked("homelab-cirdan2", "postgres", pgdata="immich/pgdata"),
+        ],
+    )
+    moves, plan = cross(have, want)
+    assert moves.conflicts == ()
+    assert moves.notices == ()
+    assert plan.operations == (
+        Migrate(
+            ("immich/library",),
+            "bilbo",
+            "cirdan",
+            ("homelab-bilbo/immich",),
+            ("homelab-cirdan2/immich",),
+        ),
+        Migrate(
+            ("immich/pgdata",),
+            "bilbo",
+            "cirdan",
+            ("homelab-bilbo/postgres",),
+            ("homelab-cirdan2/postgres",),
+        ),
+    )
+    assert set(plan.unchanged) == {
+        ("homelab-cirdan/paperless", "cirdan"),
+        ("homelab-cirdan/postgres", "cirdan"),
+    }
+
+
+def test_challenge_case_migrates_named_volume_alongside_existing_postgres() -> None:
+    """Same challenge case with project-prefixed named volumes (homelab-bilbo_pgdata ->
+    homelab-cirdan2_pgdata) while homelab-cirdan_pgdata stays running untouched."""
+    have = states(
+        bilbo=[
+            _stacked("homelab-bilbo", "immich", library="immich/library"),
+            _stacked("homelab-bilbo", "postgres", pgdata="volume:homelab-bilbo_pgdata"),
+        ],
+        cirdan=[
+            _stacked("homelab-cirdan", "paperless", data="paperless/data"),
+            _stacked("homelab-cirdan", "postgres", pgdata="volume:homelab-cirdan_pgdata"),
+        ],
+    )
+    want = states(
+        bilbo=[],
+        cirdan=[
+            _stacked("homelab-cirdan", "paperless", data="paperless/data"),
+            _stacked("homelab-cirdan", "postgres", pgdata="volume:homelab-cirdan_pgdata"),
+            _stacked("homelab-cirdan2", "immich", library="immich/library"),
+            _stacked("homelab-cirdan2", "postgres", pgdata="volume:homelab-cirdan2_pgdata"),
+        ],
+    )
+    moves, plan = cross(have, want)
+    assert moves.conflicts == ()
+    assert moves.notices == ()
+    assert plan.operations == (
+        Migrate(
+            ("immich/library",),
+            "bilbo",
+            "cirdan",
+            ("homelab-bilbo/immich",),
+            ("homelab-cirdan2/immich",),
+        ),
+        Migrate(
+            ("volume:homelab-cirdan2_pgdata",),
+            "bilbo",
+            "cirdan",
+            ("homelab-bilbo/postgres",),
+            ("homelab-cirdan2/postgres",),
+            (("volume:homelab-cirdan2_pgdata", "volume:homelab-bilbo_pgdata"),),
+        ),
+    )
+    assert set(plan.unchanged) == {
+        ("homelab-cirdan/paperless", "cirdan"),
+        ("homelab-cirdan/postgres", "cirdan"),
+    }
+
+
+def test_ambiguous_new_stacks_with_same_service_name_conflict_unless_stack_matches() -> None:
+    # Two brand-new unrelated stacks both add postgres on cirdan -> conflict, don't guess.
+    have = states(
+        bilbo=[_stacked("homelab-bilbo", "postgres", pgdata="volume:homelab-bilbo_pgdata")],
+        cirdan=[],
+    )
+    want = states(
+        bilbo=[],
+        cirdan=[
+            _stacked("cirdan-a", "postgres", pgdata="volume:cirdan-a_pgdata"),
+            _stacked("cirdan-b", "postgres", pgdata="volume:cirdan-b_pgdata"),
+        ],
+    )
+    moves, _ = cross(have, want)
+    assert len(moves.conflicts) == 1 and "adds several 'postgres'" in moves.conflicts[0].message
+
+    # If one of the newly added stacks shares the source's stack name ('immich'), it wins cleanly.
+    have_named = states(
+        bilbo=[_stacked("immich", "postgres", pgdata="volume:immich_old")],
+        cirdan=[],
+    )
+    want_named = states(
+        bilbo=[],
+        cirdan=[
+            _stacked("immich", "postgres", pgdata="volume:immich_new"),
+            _stacked("paperless", "postgres", pgdata="volume:paperless_new"),
+        ],
+    )
+    moves, plan = cross(have_named, want_named)
+    assert moves.conflicts == ()
+    assert (
+        Migrate(
+            ("volume:immich_new",),
+            "bilbo",
+            "cirdan",
+            ("immich/postgres",),
+            ("immich/postgres",),
+            (("volume:immich_new", "volume:immich_old"),),
+        )
+        in plan.operations
+    )

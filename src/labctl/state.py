@@ -1,8 +1,9 @@
 """State model shared by the planner and state collection.
 
 Every node has a desired state (from the repo) and a recorded state (what labctl last applied).
-Both are reduced to the same shape: the node's compose services, keyed by service name, and the
-stacks (compose projects) they belong to. Service names are unique per node across its stacks.
+Both are reduced to the same shape: the node's compose services, keyed by ``stack/service`` (or
+``service`` when stack is empty), and the stacks (compose projects) they belong to. Different
+stacks on one node may each define a service with the same compose name (e.g. ``postgres``).
 Which file defines a service does not matter; compose's resolved output is the source of truth.
 """
 
@@ -91,6 +92,11 @@ class Service:
     config: str = field(default="", compare=False, repr=False)
 
     @property
+    def key(self) -> str:
+        """Stable key on a node: ``stack/name``, or ``name`` when stack is empty."""
+        return service_key(self.stack, self.name)
+
+    @property
     def stateful(self) -> bool:
         return bool(self.data_paths or self.volumes)
 
@@ -129,15 +135,19 @@ class NodeState:
     ) -> NodeState:
         return cls(
             node=node,
-            services={service.name: service for service in services},
+            services={service.key: service for service in services},
             stacks={stack.name: stack for stack in stacks},
             volumes={volume.name: volume for volume in volumes},
             networks={network.name: network for network in networks},
         )
 
     def services_in(self, stack: str) -> list[str]:
-        """The names of the stack's services, in name order."""
-        return sorted(name for name, service in self.services.items() if service.stack == stack)
+        """The compose service names of the stack's services, in name order."""
+        return sorted(service.name for service in self.services.values() if service.stack == stack)
+
+    def service_keys_in(self, stack: str) -> list[str]:
+        """The service keys of the stack's services, in key order."""
+        return sorted(key for key, service in self.services.items() if service.stack == stack)
 
 
 @dataclass(frozen=True)
@@ -172,6 +182,22 @@ class Scope:
 
     def in_scope(self, node: str) -> bool:
         return node not in self.skipped
+
+
+def service_key(stack: str, name: str) -> str:
+    """Stable identifier for a service on a node: ``stack/name``, or ``name`` if stack is empty."""
+    return f"{stack}/{name}" if stack else name
+
+
+def service_name(key: str) -> str:
+    """The compose service name part of a service key (``postgres`` from ``immich/postgres``)."""
+    return key.rsplit("/", 1)[-1]
+
+
+def service_stack(key: str) -> str:
+    """The stack part of a service key (``immich`` from ``immich/postgres``; ``""`` when none)."""
+    stack, sep, _ = key.rpartition("/")
+    return stack if sep else ""
 
 
 #############################################################################

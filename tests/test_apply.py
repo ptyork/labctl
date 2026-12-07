@@ -804,7 +804,10 @@ def test_hand_made_stacks_merge_into_the_repos_stack(settings: Settings, tmp_pat
         {**APPS, "stack.yml": STACK1, "stack2.yml": STACK2},
         {"homelab-cirdan-stack1": ("stack.yml",), "homelab-cirdan-stack2": ("stack2.yml",)},
     )
-    assert plan.operations == (Update("dozzle", "cirdan"), Update("fileflows", "cirdan"))
+    assert plan.operations == (
+        Update("homelab-cirdan/dozzle", "cirdan", old_service="homelab-cirdan-stack1/dozzle"),
+        Update("homelab-cirdan/fileflows", "cirdan", old_service="homelab-cirdan-stack2/fileflows"),
+    )
     assert job.discard == ("stack.yml", "stack2.yml")
     node = FakeNode()
     run(node, job)
@@ -1074,3 +1077,65 @@ def test_wait_up_accepts_clean_one_shot_exit_and_rejects_failures(tmp_path: Path
     )
     with pytest.raises(ApplyError, match=r"plex \(exited\)"):
         run(bad_plex, job)
+
+
+def test_external_volume_is_never_removed_during_archive(tmp_path: Path) -> None:
+    node = FakeNode()
+    node.volumes = {"shared_db": True}
+    job = replace(
+        work(tmp_path, archive=("volume:shared_db",)),
+        old_external_volumes=frozenset({"shared_db"}),
+    )
+    run(node, job)
+    assert "volume rm shared_db" not in node.calls
+
+
+def test_stack_with_build_service_passes_build_flag_on_up(tmp_path: Path) -> None:
+    node = FakeNode()
+    base = work(tmp_path)
+    configs = {NEW.name: {"services": {"plex": {"build": {"context": "/srv/docker/plex"}}}}}
+    job = replace(base, desired=replace(base.desired, configs=configs))
+    run(node, job)
+    assert f"compose {HOME} homelab-cirdan up -d --build --remove-orphans" in node.calls
+
+
+def test_wait_up_checks_all_replicas_and_skips_zero_replicas(tmp_path: Path) -> None:
+    class PsNode(FakeNode):
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            super().__init__()
+            self._rows = rows
+
+        def run(self, *args: str, cwd: str = "/") -> str:
+            if "ps" in args:
+                return "\n".join(json.dumps(r) for r in self._rows)
+            return super().run(*args, cwd=cwd)
+
+    configs = {
+        NEW.name: {
+            "services": {
+                "worker": {"deploy": {"replicas": 2}},
+                "off": {"deploy": {"replicas": 0}},
+            }
+        }
+    }
+    base = work(tmp_path, services=("worker", "off"))
+    job = replace(base, desired=replace(base.desired, configs=configs))
+
+    # One crashed replica + one running replica -> still fails (not hidden by dict overwrite).
+    crashed = PsNode(
+        [
+            {"Service": "worker", "State": "exited", "ExitCode": 1, "Health": ""},
+            {"Service": "worker", "State": "running", "ExitCode": 0, "Health": ""},
+        ]
+    )
+    with pytest.raises(ApplyError, match=r"worker \(exited \(1\)\)"):
+        run(crashed, job)
+
+    # Both replicas running and 0-replica service absent -> succeeds.
+    healthy = PsNode(
+        [
+            {"Service": "worker", "State": "running", "ExitCode": 0, "Health": ""},
+            {"Service": "worker", "State": "running", "ExitCode": 0, "Health": ""},
+        ]
+    )
+    run(healthy, job)

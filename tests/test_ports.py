@@ -124,3 +124,27 @@ def test_ports_that_move_to_another_node_or_port() -> None:
     assert moved_ports(after, before, ["c"]) == []  # no node the plan changes
     (plex,) = [m for m in moved_ports(after, before, ["b"]) if m.service == "plex"]
     assert (plex.before, plex.after) == ((), (("b", (TCP32400,)),))  # a: not this plan's
+
+
+def test_host_ip_filtering_ipv4_ipv6_wildcards_and_ranges() -> None:
+    # Docker on 10.0.0.2:80 must not hide host nginx on 127.0.0.1:80.
+    uses = port_map(
+        "n",
+        {("x", "a"): (Port("tcp", 80, "10.0.0.2"),), ("x", "b"): (Port("tcp", 80, "127.0.0.1"),)},
+        [ours("a", Port("tcp", 80, "10.0.0.2"))],
+        [Listener(Port("tcp", 80, "127.0.0.1"), "nginx")],
+    )
+    by_owner = {u.owner: u.clashes for u in uses}
+    assert by_owner["b"] == ("process nginx",)
+    assert by_owner["process nginx"] == ("b",)
+
+    # IPv4 0.0.0.0 does not clash with IPv6 ::1; :: is dual-stack on Linux and clashes with both.
+    assert not Port("tcp", 80, "0.0.0.0").clashes(Port("tcp", 80, "::1"))
+    assert Port("tcp", 80, "::").clashes(Port("tcp", 80, "127.0.0.1"))
+    assert Port("tcp", 80, "0.0.0.0").clashes(Port("tcp", 80, "127.0.0.1"))
+    assert Port("tcp", 80, "::").clashes(Port("tcp", 80, "::1"))
+    assert Port("tcp", 80, "2001:0db8::1").clashes(Port("tcp", 80, "2001:db8::1"))
+
+    # Large port range completes quickly (O(N), not O(N^2)).
+    wide = tuple(Port("udp", p) for p in range(50000, 55000))
+    assert len(port_map("n", {("x", "turn"): wide}, [], [])) == 5000

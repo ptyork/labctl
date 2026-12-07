@@ -80,32 +80,34 @@ def test_stacks_are_found_named_and_resolved_as_on_the_node(repo: Settings, tmp_
         "docker": Stack("docker", ("infra.yml",)),  # no name: DEPLOY_DIR's folder name
         "media": Stack("media", ("media-extra.yml", "media.yml")),
     }
-    assert {n: s.stack for n, s in state.services.items()} == {
-        "npm": "docker",
-        "proxy": "docker",
-        "plex": "media",
-        "tdarr": "media",
+    assert {k: s.stack for k, s in state.services.items()} == {
+        "docker/npm": "docker",
+        "docker/proxy": "docker",
+        "media/plex": "media",
+        "media/tdarr": "media",
     }
-    assert state.services["plex"].data_paths == ("plex",)
+    assert state.services["media/plex"].data_paths == ("plex",)
     assert list(desired.not_stacks) == ["settings.yml"]
     assert "additional properties 'theme' not allowed" in desired.not_stacks["settings.yml"]
     # Paths compose resolved under the local bundle are reported as they are on the node.
-    proxy = desired.service_config("proxy")
+    proxy = desired.service_config("docker/proxy")
     assert proxy["volumes"][0]["source"] == "/srv/docker/certs"
     assert "infra-part.yml" in desired.files
 
 
 @needs_docker
-def test_service_names_must_be_unique_on_a_node(repo: Settings, tmp_path: Path) -> None:
-    with pytest.raises(ComposeError, match="'plex' is in two stacks, 'a' and 'b'"):
-        resolve(
-            repo,
-            tmp_path,
-            {
-                "a.yml": "name: a\ninclude: [apps/plex.yml]\n",
-                "b.yml": "name: b\nservices: {plex: {image: plex}}\n",
-            },
-        )
+def test_two_stacks_on_one_node_may_share_a_service_name(repo: Settings, tmp_path: Path) -> None:
+    desired = resolve(
+        repo,
+        tmp_path,
+        {
+            "a.yml": "name: a\ninclude: [apps/plex.yml]\n",
+            "b.yml": "name: b\nservices: {plex: {image: plex}}\n",
+        },
+    )
+    assert sorted(desired.state.services) == ["a/plex", "b/plex"]
+    assert desired.state.services["a/plex"].name == "plex"
+    assert desired.state.services["b/plex"].stack == "b"
 
 
 def test_node_files_may_not_shadow_the_lab_config(repo: Settings, tmp_path: Path) -> None:
@@ -185,8 +187,8 @@ def test_compose_file_with_env_file_dotenv_resolves(repo: Settings, tmp_path: Pa
             ),
         },
     )
-    assert "web" in desired.state.services
-    assert desired.service_config("web")["environment"]["APPDATA_DIR"] == "/srv/appdata"
+    assert "app/web" in desired.state.services
+    assert desired.service_config("app/web")["environment"]["APPDATA_DIR"] == "/srv/appdata"
 
 
 @needs_docker
@@ -207,5 +209,5 @@ def test_compose_override_file_merges_after_base(repo: Settings, tmp_path: Path)
     assert dict(desired.state.stacks) == {
         "docker": Stack("docker", ("compose.yaml", "compose.override.yaml")),
     }
-    env = desired.service_config("web")["environment"]
+    env = desired.service_config("docker/web")["environment"]
     assert env["MODE"] == "override" and env["EXTRA"] == "/srv/appdata"

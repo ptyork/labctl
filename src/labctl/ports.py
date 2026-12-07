@@ -71,9 +71,9 @@ class PortUse:
 def declared_ports(desired: Desired) -> dict[tuple[str, str], tuple[Port, ...]]:
     """The host ports each of the node's services publishes, by (stack, service)."""
     return {
-        (service.stack, name): ports
-        for name, service in sorted(desired.state.services.items())
-        if (ports := published(desired.service_config(name)))
+        (service.stack, service.name): ports
+        for key, service in sorted(desired.state.services.items())
+        if (ports := published(desired.service_config(key)))
     }
 
 
@@ -184,13 +184,13 @@ def port_map(
     wanted = {key: set(map(_plain, ports)) for key, ports in (declared or {}).items()}
     held: set[tuple[tuple[str, str], Port]] = set()
     uses: list[PortUse] = []
-    docker_ports: set[tuple[str, int]] = set()
+    docker_ports: dict[tuple[str, int], list[Port]] = {}
     for container in containers:
         if not container.up:
             continue
         key = (container.project, container.service)
         for port in map(_plain, container.ports):
-            docker_ports.add((port.protocol, port.port))
+            docker_ports.setdefault((port.protocol, port.port), []).append(port)
             if not container.managed:
                 uses.append(PortUse(node, port, container.name, CONTAINER, RUNNING))
             elif declared is None or port in wanted.get(key, ()):
@@ -205,7 +205,7 @@ def port_map(
     seen: set[tuple[Port, str]] = set()
     for listener in listeners:
         port = _plain(listener.port)
-        published = (port.protocol, port.port) in docker_ports
+        published = any(dp.clashes(port) for dp in docker_ports.get((port.protocol, port.port), ()))
         if published or listener.process in docker.PROCESSES or (port, listener.process) in seen:
             continue
         seen.add((port, listener.process))
@@ -215,15 +215,22 @@ def port_map(
 
 def _with_clashes(uses: list[PortUse]) -> list[PortUse]:
     """The uses, each with the others it clashes with (see the module's docstring)."""
+    by_port: dict[tuple[str, int], list[int]] = {}
+    for i, use in enumerate(uses):
+        by_port.setdefault((use.port.protocol, use.port.port), []).append(i)
     clashes: dict[int, list[str]] = {}
-    for (i, one), (j, other) in combinations(enumerate(uses), 2):
-        if not one.port.clashes(other.port) or (one.kind, one.name) == (other.kind, other.name):
+    for indices in by_port.values():
+        if len(indices) < 2:
             continue
-        both_wanted = one.wanted and other.wanted
-        none_leaving = NOT_IN_CONFIG not in (one.state, other.state)
-        if none_leaving and (both_wanted or NOT_RUNNING in (one.state, other.state)):
-            clashes.setdefault(i, []).append(other.owner)
-            clashes.setdefault(j, []).append(one.owner)
+        for i, j in combinations(indices, 2):
+            one, other = uses[i], uses[j]
+            if not one.port.clashes(other.port) or (one.kind, one.name) == (other.kind, other.name):
+                continue
+            both_wanted = one.wanted and other.wanted
+            none_leaving = NOT_IN_CONFIG not in (one.state, other.state)
+            if none_leaving and (both_wanted or NOT_RUNNING in (one.state, other.state)):
+                clashes.setdefault(i, []).append(other.owner)
+                clashes.setdefault(j, []).append(one.owner)
     return [
         replace(use, clashes=tuple(clashes[i])) if i in clashes else use
         for i, use in enumerate(uses)

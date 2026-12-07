@@ -44,7 +44,7 @@ from labctl.planning import Planned, gone
 from labctl.ports import PortMove
 from labctl.rollout import Applied
 from labctl.runtime import DEFER, Conflict, Port, Runtime, TakeDown
-from labctl.state import NodeState, Scope, Service, is_volume, key_label
+from labctl.state import NodeState, Scope, Service, is_volume, key_label, service_name
 from labctl.text import human_size, plural
 from labctl.validate import Checked
 
@@ -276,14 +276,18 @@ def render_stacks(
             case Add(service, node):
                 state = collected.desired[node].state
                 note = _remote_note(state.services.get(service), "mounted as it is")
-                add(node, stack_of(state, service), f"* add:     {service}{note}")
+                add(node, stack_of(state, service), f"* add:     {service_name(service)}{note}")
             case Remove(service, node):
                 recorded = collected.recorded.get(node)
                 note = _remove_note(op, collected)
-                add(node, stack_of(recorded, service), f"* [red]remove[/]:  {service}{note}")
-            case Update(service, node):
+                add(
+                    node,
+                    stack_of(recorded, service),
+                    f"* [red]remove[/]:  {service_name(service)}{note}",
+                )
+            case Update(service, node, old_service):
                 recorded = collected.recorded.get(node)
-                before = recorded.services.get(service) if recorded else None
+                before = recorded.services.get(old_service or service) if recorded else None
                 after = collected.desired[node].state.services[service]
                 changes = definition_changes(before.config if before else "", after.config, secrets)
                 was = before.stack if before else after.stack
@@ -296,7 +300,7 @@ def render_stacks(
                 add(
                     node,
                     after.stack,
-                    f"* update:  {service}{escape(how)}",
+                    f"* update:  {service_name(service)}{escape(how)}",
                     *(f"    {escape(line)}" for line in changes),
                 )
             case Migrate(_, source, target, removed, added):
@@ -306,7 +310,7 @@ def render_stacks(
                     add(
                         source,
                         stack_of(collected.recorded.get(source), service),
-                        f"* migrate: {service} (move to {to})",
+                        f"* migrate: {service_name(service)} (move to {to})",
                     )
                 frm = collected.recorded.get(source)
                 origin = f"{source}/{stack_of(frm, removed[0])}" if removed else source
@@ -315,7 +319,8 @@ def render_stacks(
                     add(
                         target,
                         stack_of(there, service),
-                        f"* migrate: {service} (move from {origin}; {escape(details)})",
+                        f"* migrate: {service_name(service)} (move from {origin}; "
+                        f"{escape(details)})",
                     )
             case Restore(service, node, source, stamp, entries=restored, size=size):
                 where = "its archive" if source == node else f"{source}'s archive"
@@ -324,7 +329,7 @@ def render_stacks(
                 add(
                     node,
                     stack_of(collected.desired[node].state, service),
-                    f"* restore: {service} from {where} {stamp} ({escape(note)})",
+                    f"* restore: {service_name(service)} from {where} {stamp} ({escape(note)})",
                 )
 
     for node, bundle in sorted(collected.desired.items()):

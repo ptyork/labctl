@@ -16,11 +16,11 @@ from labctl.bundle import Desired
 
 def container_names(desired: Desired) -> dict[str, str]:
     """The container name of each of the node's services: its `container_name`, else compose's
-    `<project>-<service>-1`. Name -> service."""
+    `<project>-<service>-1`. Name -> service key."""
     names = {}
-    for service, info in sorted(desired.state.services.items()):
-        config = desired.service_config(service)
-        names[str(config.get("container_name") or f"{info.stack}-{service}-1")] = service
+    for key, info in sorted(desired.state.services.items()):
+        config = desired.service_config(key)
+        names[str(config.get("container_name") or f"{info.stack}-{info.name}-1")] = key
     return names
 
 
@@ -54,16 +54,20 @@ def split_links(desired: Mapping[str, Desired], nodes: Iterable[str] | None = No
             One line each: "frodo: transmission uses container gluetun (network_mode), which
             the lab config runs on bilbo; both must be on one node".
     """
-    where = {name: node for node, bundle in desired.items() for name in container_names(bundle)}
+    where: dict[str, set[str]] = {}
+    for node, bundle in desired.items():
+        for name in container_names(bundle):
+            where.setdefault(name, set()).add(node)
     problems = []
     for node in sorted(desired if nodes is None else set(nodes) & set(desired)):
         bundle = desired[node]
-        for service in sorted(bundle.state.services):
-            for name, how in links(bundle.service_config(service)):
-                other = where.get(name)
-                if other is not None and other != node:
+        for key, info in sorted(bundle.state.services.items()):
+            for name, how in links(bundle.service_config(key)):
+                others = where.get(name, set())
+                if others and node not in others:
+                    other = ", ".join(sorted(others))
                     problems.append(
-                        f"{node}: {service} uses container {name} ({how}), which the lab config "
+                        f"{node}: {info.name} uses container {name} ({how}), which the lab config "
                         f"runs on {other}; both must be on one node"
                     )
     return problems

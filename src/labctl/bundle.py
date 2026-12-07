@@ -51,7 +51,7 @@ from labctl.state import Dirs, NodeState, Stack
 REQUIRED_VARS = ("DEPLOY_DIR", "APPDATA_DIR")
 
 # Prompt defaults for missing variables: offer another variable's value (not used silently).
-SUGGESTIONS = {"DEPLOY_DIR": "APPDATA_DIR"}
+SUGGESTIONS: dict[str, str] = {}
 
 # Why a top-level yml that resolves is not a stack.
 NO_SERVICES = "defines no services"
@@ -110,8 +110,8 @@ class Desired:
         return top_level(self.files)
 
     def service_config(self, service: str) -> dict[str, Any]:
-        stack = self.state.services[service].stack
-        definition: dict[str, Any] = (self.configs[stack].get("services") or {})[service]
+        info = self.state.services[service]
+        definition: dict[str, Any] = (self.configs[info.stack].get("services") or {})[info.name]
         return definition
 
 
@@ -309,9 +309,12 @@ def resolve_desired(
         details = "\n".join(f"{name}: {error}" for name, error in sorted(broken.items()))
         raise ComposeError(f"{node}: compose file(s) failed to resolve:\n{details}")
     resolved = resolve_stacks(location, stacks, home)
-    state = reduce_stacks(node, resolved, env.values["APPDATA_DIR"])
+    bundle_files = manifest(bundle)
+    state = reduce_stacks(
+        node, resolved, env.values["APPDATA_DIR"], deploy_dir=home, files=bundle_files
+    )
     configs = {stack.name: config for stack, config in resolved}
-    return Desired(node, bundle, env, configs, state, manifest(bundle), not_stacks)
+    return Desired(node, bundle, env, configs, state, bundle_files, not_stacks)
 
 
 def check_dirs(node: str, deploy_dir: str, appdata_dir: str) -> None:
@@ -481,6 +484,50 @@ def include_paths(text: str) -> list[str]:
                 if isinstance(value, str)
                 else [path for path in value or [] if isinstance(path, str)]
             )
+    return paths
+
+
+def referenced_paths(text: str) -> list[str]:
+    """Paths a compose file refers to: ``include``, ``extends``, ``env_file``, ``build`` contexts
+    and dockerfiles, and top-level ``configs`` / ``secrets`` files."""
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    paths: list[str] = include_paths(text)
+    services = data.get("services")
+    for service in (services if isinstance(services, dict) else {}).values():
+        if not isinstance(service, dict):
+            continue
+        env_file = service.get("env_file")
+        if isinstance(env_file, str):
+            paths.append(env_file)
+        elif isinstance(env_file, list):
+            for item in env_file:
+                if isinstance(item, str):
+                    paths.append(item)
+                elif isinstance(item, dict) and isinstance(item.get("path"), str):
+                    paths.append(item["path"])
+        extends = service.get("extends")
+        if isinstance(extends, dict) and isinstance(extends.get("file"), str):
+            paths.append(extends["file"])
+        build = service.get("build")
+        if isinstance(build, str):
+            paths.append(build)
+        elif isinstance(build, dict):
+            raw_ctx = build.get("context")
+            context = raw_ctx if isinstance(raw_ctx, str) else "."
+            paths.append(context)
+            dockerfile = build.get("dockerfile")
+            if isinstance(dockerfile, str):
+                paths.append(str(PurePosixPath(context) / dockerfile))
+    for section in ("configs", "secrets"):
+        entries = data.get(section)
+        for entry in (entries if isinstance(entries, dict) else {}).values():
+            if isinstance(entry, dict) and isinstance(entry.get("file"), str):
+                paths.append(entry["file"])
     return paths
 
 

@@ -21,15 +21,20 @@ def cirdan_config() -> dict[str, Any]:
 def test_reduce_cirdan(cirdan_config: dict[str, Any]) -> None:
     state = reduce_config("cirdan", cirdan_config, CIRDAN_APPDATA)
     assert state.node == "cirdan"
-    assert list(state.services) == ["dockerproxy", "dozzle-agent", "fileflows", "portainer-agent"]
+    assert list(state.services) == [
+        "homelab-cirdan/dockerproxy",
+        "homelab-cirdan/dozzle-agent",
+        "homelab-cirdan/fileflows",
+        "homelab-cirdan/portainer-agent",
+    ]
 
-    fileflows = state.services["fileflows"]
+    fileflows = state.services["homelab-cirdan/fileflows"]
     # logs, media and docker.sock are outside the managed root: node-local, not data.
     assert fileflows.data_paths == ("fileflows/data",)
     assert fileflows.stateful
 
     for stateless in ("dockerproxy", "dozzle-agent", "portainer-agent"):
-        assert not state.services[stateless].stateful, stateless
+        assert not state.services[f"homelab-cirdan/{stateless}"].stateful, stateless
 
 
 def test_fingerprint_changes_only_for_the_edited_service(cirdan_config: dict[str, Any]) -> None:
@@ -38,7 +43,7 @@ def test_fingerprint_changes_only_for_the_edited_service(cirdan_config: dict[str
     after = reduce_config("cirdan", cirdan_config, CIRDAN_APPDATA)
 
     changed = [s for s in before.services if before.services[s] != after.services[s]]
-    assert changed == ["fileflows"]
+    assert changed == ["homelab-cirdan/fileflows"]
 
 
 def test_fingerprint_ignores_key_order(cirdan_config: dict[str, Any]) -> None:
@@ -97,7 +102,7 @@ def test_volumes_by_real_name_and_kind() -> None:
         },
     }
     state = reduce_config("frodo", config, CIRDAN_APPDATA)
-    app = state.services["app"]
+    app = state.services["homelab-frodo/app"]
     assert app.volumes == ("homelab-frodo_data", "shared-data")
     assert app.data_paths == ("app",)  # the bind in disguise, under APPDATA_DIR
     assert app.mounts == (
@@ -150,4 +155,103 @@ def test_networks_by_real_name_with_their_services() -> None:
     assert (proxy.key, proxy.stack, proxy.services) == ("reverse_proxy", "homelab-bilbo", ("npm",))
     assert proxy.config == '{"driver":"bridge","ipam":{}}'  # the name is the key it is found by
     assert default.services == ("app", "npm")
-    assert state.services["npm"].config == canonical(config["services"]["npm"])
+    assert state.services["homelab-bilbo/npm"].config == canonical(config["services"]["npm"])
+
+
+def test_external_network_does_not_overwrite_owned_network() -> None:
+    from labctl.compose import reduce_stacks
+    from labctl.state import Stack
+
+    proxy = (
+        Stack("proxy", ("proxy.yml",)),
+        {
+            "name": "proxy",
+            "services": {"npm": {"image": "npm", "networks": {"reverse_proxy": None}}},
+            "networks": {
+                "reverse_proxy": {"name": "reverse_proxy", "driver": "bridge", "ipam": {}},
+            },
+        },
+    )
+    web = (
+        Stack("web", ("web.yml",)),
+        {
+            "name": "web",
+            "services": {"app": {"image": "app", "networks": {"reverse_proxy": None}}},
+            "networks": {
+                "reverse_proxy": {"name": "reverse_proxy", "external": True},
+            },
+        },
+    )
+    state = reduce_stacks("bilbo", [proxy, web], CIRDAN_APPDATA)
+    net = state.networks["reverse_proxy"]
+    assert net.stack == "proxy" and '"driver":"bridge"' in net.config
+
+
+def test_tmpfs_volume_is_ignored_and_custom_drivers_include_identifier() -> None:
+    config = {
+        "name": "app",
+        "services": {
+            "plex": {
+                "volumes": [
+                    {"type": "volume", "source": "ram", "target": "/transcode"},
+                    {"type": "volume", "source": "cloud", "target": "/cloud"},
+                ]
+            }
+        },
+        "volumes": {
+            "ram": {
+                "name": "app_ram",
+                "driver": "local",
+                "driver_opts": {"type": "tmpfs", "device": "tmpfs"},
+            },
+            "cloud": {
+                "name": "app_cloud",
+                "driver": "rclone",
+                "driver_opts": {"remote": "gdrive:media"},
+            },
+        },
+    }
+    state = reduce_config("frodo", config, CIRDAN_APPDATA)
+    plex = state.services["app/plex"]
+    assert plex.volumes == () and not plex.stateful
+    assert plex.remote == (("app_cloud", "driver rclone (gdrive:media)"),)
+
+
+def test_configs_secrets_and_build_files_change_service_fingerprint() -> None:
+    cfg = {
+        "name": "app",
+        "services": {
+            "web": {
+                "image": "nginx",
+                "configs": [{"source": "nginx_conf", "target": "/etc/nginx/nginx.conf"}],
+                "secrets": [{"source": "api_key"}],
+                "build": {"context": "/srv/docker/web", "dockerfile": "Dockerfile"},
+            },
+            "other": {"image": "alpine"},
+        },
+        "configs": {"nginx_conf": {"file": "/srv/docker/conf/nginx.conf"}},
+        "secrets": {"api_key": {"file": "/srv/docker/sec/key.txt"}},
+    }
+    base_files = {
+        "conf/nginx.conf": "aaa",
+        "sec/key.txt": "bbb",
+        "web/Dockerfile": "ccc",
+        "web/app.py": "ddd",
+    }
+    s0 = reduce_config("a", cfg, CIRDAN_APPDATA, deploy_dir="/srv/docker", files=base_files)
+    s_cfg = reduce_config(
+        "a",
+        cfg,
+        CIRDAN_APPDATA,
+        deploy_dir="/srv/docker",
+        files={**base_files, "conf/nginx.conf": "x"},
+    )
+    s_sec = reduce_config(
+        "a", cfg, CIRDAN_APPDATA, deploy_dir="/srv/docker", files={**base_files, "sec/key.txt": "x"}
+    )
+    s_build = reduce_config(
+        "a", cfg, CIRDAN_APPDATA, deploy_dir="/srv/docker", files={**base_files, "web/app.py": "x"}
+    )
+    for changed in (s_cfg, s_sec, s_build):
+        assert changed.services["app/web"].fingerprint != s0.services["app/web"].fingerprint
+        assert changed.services["app/other"].fingerprint == s0.services["app/other"].fingerprint

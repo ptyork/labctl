@@ -408,12 +408,13 @@ def _restores(collected: Collected, plan: Plan, options: Options, ask: Ask | Non
 
 
 def _known_services(collected: Collected, names: tuple[str, ...]) -> set[str]:
-    """--no-migrate values must be service names the plan knows about."""
+    """--no-migrate values must be service keys or compose service names the plan knows about."""
     known = {
-        name
+        ref
         for state in [*collected.desired_states.values(), *collected.recorded.values()]
         if state is not None
-        for name in state.services
+        for key, service in state.services.items()
+        for ref in (key, service.name)
     }
     unknown = sorted(set(names) - known)
     if unknown:

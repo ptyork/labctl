@@ -90,6 +90,7 @@ from labctl.state import (
     is_volume,
     key_label,
     mount_spec,
+    service_name,
     under,
     volume_key,
     volume_name,
@@ -158,6 +159,8 @@ class NodeWork:
     # Projects running from DEPLOY_DIR whose files are gone and that no stack of the bundle has:
     # taken down by name, for good (nothing could bring them back).
     trash: tuple[str, ...] = ()
+    # Volumes marked ``external: true`` in recorded state: never removed by archive.
+    old_external_volumes: frozenset[str] = frozenset()
 
 
 def _migrate_and_move(node: str, migrates: list[Migrate], moves: tuple[Move, ...]) -> str:
@@ -224,9 +227,21 @@ def node_work(plan: Plan, collected: Collected, scope: Scope) -> list[NodeWork]:
         if record_only and not view.untracked:
             continue
         old_dirs = view.recorded_dirs or desired.dirs
+        ext_volumes = frozenset(v.name for v in recorded.volumes.values() if v.external)
         archive = [(key, "removed") for op in ops if isinstance(op, Remove) for key in op.archive]
-        archive += [(key, "migrated") for op in migrates if op.source == node for key in op.archive]
-        archive += [(move.old, "renamed") for move, _, _ in moves if move.kind == VOLUME]
+        archive += [
+            (key, "migrated")
+            for op in migrates
+            if op.source == node
+            for key in op.archive
+            if not (is_volume(key) and volume_name(key) in ext_volumes)
+        ]
+        archive += [
+            (move.old, "renamed")
+            for move, _, _ in moves
+            if move.kind == VOLUME
+            and not (is_volume(move.old) and volume_name(move.old) in ext_volumes)
+        ]
         work.append(
             NodeWork(
                 node=node,
@@ -244,6 +259,7 @@ def node_work(plan: Plan, collected: Collected, scope: Scope) -> list[NodeWork]:
                 record_only=record_only,
                 old_services=dict(recorded.services),
                 trash=trash,
+                old_external_volumes=ext_volumes,
             )
         )
     return work
@@ -495,7 +511,7 @@ class Executor:
         # is down has nothing running.
         stacks: dict[str, list[str]] = {}
         for service in op.removed:
-            stacks.setdefault(src.old_stack_of[service], []).append(service)
+            stacks.setdefault(src.old_stack_of[service], []).append(service_name(service))
         for name, services in stacks.items():
             if name not in src.runtime.running:
                 continue
@@ -858,7 +874,6 @@ class Executor:
         # d. Up: the stacks that run after apply, each waited for. The others stay down with their
         # new files.
         had_containers = {stack.name for stack in kept}
-        deferred = {*work.runtime.defer, *work.runtime.stay_down}
         for stack in wanted:
             if stack.name not in start:
                 node.log(f"check {stack.name}")
@@ -869,27 +884,44 @@ class Executor:
             if stack.name not in had_containers:  # a new stack goes again; others are restored
                 undo.append((f"down {stack.name}", partial(node.compose, home, stack, "down")))
             services = desired.state.services_in(stack.name)
+            deferred = work.runtime.held_in(stack.name)
             held = [service for service in services if service in deferred]
+            build = ("--build",) if _stack_has_build(desired, stack.name) else ()
             with self.steps.step(work.node, f"up {stack.name}") as step:
                 if not held:
-                    node.compose(home, stack, "up", "-d", "--remove-orphans", watch=step.update)
+                    node.compose(
+                        home, stack, "up", "-d", *build, "--remove-orphans", watch=step.update
+                    )
                 elif len(held) == len(services):
                     node.compose(
-                        home, stack, "up", "--no-start", "--remove-orphans", watch=step.update
+                        home,
+                        stack,
+                        "up",
+                        "--no-start",
+                        *build,
+                        "--remove-orphans",
+                        watch=step.update,
                     )
                 else:
                     rest = [service for service in services if service not in deferred]
                     node.compose(
-                        home, stack, "up", "-d", "--remove-orphans", *rest, watch=step.update
+                        home,
+                        stack,
+                        "up",
+                        "-d",
+                        *build,
+                        "--remove-orphans",
+                        *rest,
+                        watch=step.update,
                     )
-                    node.compose(home, stack, "up", "--no-start", *held, watch=step.update)
+                    node.compose(home, stack, "up", "--no-start", *build, *held, watch=step.update)
                 self._wait_up(node, work, stack, step)
                 changes = container_changes(
                     self.before.get(work.node, {}),
                     node.snapshot(),
                     stack.name,
                     came_from=work.old_projects,
-                    staying=desired.state.services,
+                    staying={s.name for s in desired.state.services.values()},
                 )
                 if changes:
                     step.result = f"{step.result}, {changes}" if step.result else str(changes)
@@ -915,12 +947,13 @@ class Executor:
         """Until every service of the stack runs (healthy, where it has a healthcheck) or, for
         one-shot services, exited cleanly; services left created and not started are skipped."""
         home = work.desired.dirs.deploy_dir
-        expected = [
-            service.name
+        held = work.runtime.held_in(stack.name)
+        replicas = {
+            service.name: _service_replicas(work.desired, stack.name, service.name)
             for service in work.desired.state.services.values()
-            if service.stack == stack.name
-            and service.name not in {*work.runtime.defer, *work.runtime.stay_down}
-        ]
+            if service.stack == stack.name and service.name not in held
+        }
+        expected = [name for name, count in replicas.items() if count > 0]
         one_shot = _one_shot_services(work.desired, stack.name)
         deadline = time.monotonic() + self.wait
         while True:
@@ -930,27 +963,44 @@ class Executor:
                 *docker.compose(*docker.stack_args(stack), "ps", "--all", "--format", "json"),
                 cwd=home,
             )
-            rows: dict[str, dict[str, Any]] = {row["Service"]: row for row in ps_rows(ps)}
+            by_service: dict[str, list[dict[str, Any]]] = {}
+            for row in ps_rows(ps):
+                by_service.setdefault(str(row["Service"]), []).append(row)
             for service in expected:
-                row = rows.get(service, {})
-                state, health = row.get("State", ""), row.get("Health", "")
-                exit_code = row.get("ExitCode")
-                if (
-                    state == "exited"
-                    and exit_code == 0
-                    and health in ("", "healthy")
-                    and service in one_shot
-                ):
+                rows = by_service.get(service, [])
+                if not rows:
+                    pending.append(f"{service} (no container)")
+                    continue
+                svc_failed: list[str] = []
+                svc_pending: list[str] = []
+                svc_completed = 0
+                for row in rows:
+                    state, health = row.get("State", ""), row.get("Health", "")
+                    exit_code = row.get("ExitCode")
+                    if (
+                        state == "exited"
+                        and exit_code == 0
+                        and health in ("", "healthy")
+                        and service in one_shot
+                    ):
+                        svc_completed += 1
+                    elif state in ("exited", "dead") or health == "unhealthy":
+                        detail = state
+                        if state == "exited" and exit_code not in (None, 0):
+                            detail = f"{state} ({exit_code})"
+                        if health:
+                            detail = f"{detail}, {health}"
+                        svc_failed.append(f"{service} ({detail})")
+                    elif state != "running" or health not in ("", "healthy"):
+                        svc_pending.append(f"{service} ({state or 'no container'})")
+                if svc_failed:
+                    failed.extend(svc_failed)
+                elif svc_pending:
+                    pending.extend(svc_pending)
+                elif len(rows) < replicas[service]:
+                    pending.append(f"{service} ({len(rows)}/{replicas[service]} replicas)")
+                elif svc_completed == len(rows):
                     completed += 1
-                elif state in ("exited", "dead") or health == "unhealthy":
-                    detail = state
-                    if state == "exited" and exit_code not in (None, 0):
-                        detail = f"{state} ({exit_code})"
-                    if health:
-                        detail = f"{detail}, {health}"
-                    failed.append(f"{service} ({detail})")
-                elif state != "running" or health not in ("", "healthy"):
-                    pending.append(f"{service} ({state or 'no container'})")
             if failed:
                 raise ApplyError(f"{work.node}: not running: {', '.join(failed)}")
             up = len(expected) - len(pending) - completed
@@ -986,6 +1036,9 @@ class Executor:
         for key, reason in work.archive:
             if is_volume(key):
                 name = volume_name(key)
+                if name in work.old_external_volumes:
+                    self.steps.note(f"{work.node}: external volume {name} left alone")
+                    continue
                 if not node.volume_exists(name):
                     continue
                 users = node.volume_users(name)
@@ -1036,6 +1089,25 @@ class Executor:
             node.upload(Path(tmp), home)
         node.script(f'printf "%s\\n" "$1" > "$HOME/{HOME_POINTER}"', home)
         self.recorded.append(work.node)
+
+
+def _service_replicas(desired: Desired, stack: str, service: str) -> int:
+    """Desired container count for ``service`` from ``deploy.replicas`` (default 1)."""
+    cfg = ((desired.configs.get(stack) or {}).get("services") or {}).get(service)
+    if not isinstance(cfg, Mapping):
+        return 1
+    deploy = cfg.get("deploy")
+    if isinstance(deploy, Mapping):
+        replicas = deploy.get("replicas")
+        if isinstance(replicas, int) and not isinstance(replicas, bool):
+            return max(0, replicas)
+    return 1
+
+
+def _stack_has_build(desired: Desired, stack: str) -> bool:
+    """Whether any service in ``stack`` builds an image locally (needs ``--build`` on ``up``)."""
+    services = (desired.configs.get(stack) or {}).get("services") or {}
+    return any(isinstance(cfg, Mapping) and cfg.get("build") for cfg in services.values())
 
 
 def _one_shot_services(desired: Desired, stack: str) -> frozenset[str]:

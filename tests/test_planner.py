@@ -142,7 +142,7 @@ def test_same_compose_key_in_two_stacks_is_not_shared() -> None:
     b = Service("b", (), ("two_data",), "b-v1", stack="two")
     plan = make_plan(homelab(x=[a], y=[b]), homelab(x=[a, b], y=[]))
     (op,) = plan.operations
-    assert op == migrate(("volume:two_data",), "x", "y", "b")
+    assert op == migrate(("volume:two_data",), "x", "y", "two/b")
 
 
 def test_a_removed_service_s_volume_is_archived() -> None:
@@ -335,3 +335,47 @@ def test_scope_is_the_nodes_named() -> None:
 def test_scope_rejects_bad_targets(nodes: set[str], targets: list[str], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         Scope.build(nodes, targets)
+
+
+def test_shared_folder_does_not_block_private_archive_or_migrate() -> None:
+    """Two services sharing one folder under APPDATA_DIR still keep their private folders
+    independent for archiving and migration."""
+    sonarr = Service("sonarr", ("sonarr/config", "shared-cache"), fingerprint="s1")
+    radarr = Service("radarr", ("radarr/config", "shared-cache"), fingerprint="r1")
+
+    # Removing sonarr archives sonarr/config while leaving shared-cache for radarr.
+    removed = make_plan(homelab(frodo=[radarr]), homelab(frodo=[sonarr, radarr]))
+    assert removed.operations == (Remove("sonarr", "frodo", archive=("sonarr/config",)),)
+
+    # Moving sonarr to bilbo migrates sonarr/config and still emits the "shared" notice for
+    # shared-cache (which stays on frodo with radarr).
+    moved = make_plan(
+        homelab(frodo=[radarr], bilbo=[sonarr]),
+        homelab(frodo=[sonarr, radarr], bilbo=[]),
+    )
+    assert moved.operations == (migrate(("sonarr/config",), "frodo", "bilbo", "sonarr"),)
+    assert moved.notices == (
+        NotMigrated(
+            ("shared-cache",),
+            "frodo",
+            "shared",
+            (("sonarr", "bilbo"),),
+            kept=("radarr",),
+            moved=("sonarr",),
+        ),
+    )
+
+
+def test_one_service_with_two_private_folders_migrates_as_one_operation() -> None:
+    plan = make_plan(homelab(frodo=[], bilbo=[NPM]), homelab(frodo=[NPM], bilbo=[]))
+    assert plan.operations == (migrate(("letsencrypt", "npm"), "frodo", "bilbo", "npm"),)
+
+
+def test_external_volume_is_not_archived_on_remove() -> None:
+    from labctl.state import Volume
+
+    ext_pg = Service("pg", (), ("shared-pg",), "pg-v1")
+    have = {"a": NodeState.of("a", ext_pg, volumes=[Volume("shared-pg", "pg", "", external=True)])}
+    want = {"a": NodeState.of("a")}
+    plan = make_plan(want, have)
+    assert plan.operations == (Remove("pg", "a", archive=()),)
