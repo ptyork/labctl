@@ -28,10 +28,13 @@ FILES_FOLDER = "/d/.labctl/archive"
 NOW = datetime(2026, 11, 7, 12, 0, 0, tzinfo=UTC)
 
 
-def data(path: str, *mounts: tuple[str, str], reason: str = "removed") -> Entry:
+def data(path: str, *mounts: tuple[str, str], reason: str = "removed", stack: str = "") -> Entry:
     sidecar = {
         "reason": reason,
-        "mounts": [{"service": service, "target": target} for service, target in mounts],
+        "mounts": [
+            {"service": service, "target": target, **({"stack": stack} if stack else {})}
+            for service, target in mounts
+        ],
     }
     return Entry(FOLDER, path, 1024, False, sidecar)
 
@@ -135,6 +138,55 @@ def test_services_narrow_to_their_groups() -> None:
     assert deleted(everything, services=["heimdall"]) == {OLD}
 
 
+def test_stacks_mounts_and_files_filter_granularly() -> None:
+    lidarr = data(
+        "bench-lidarr-20261105-100000",
+        ("bench-media", "/data/lidarr"),
+        reason="migrated",
+        stack="homelab-test",
+    )
+    plex = data(
+        "bench-plexms-20261105-100000",
+        ("bench-media", "/data/plexms"),
+        reason="migrated",
+        stack="homelab-test",
+    )
+    mc = data("minecraft-20261105-100000", ("minecraft", "/data"), stack="homelab-samwise")
+    bench_yml_old = stray("bench.yml-20261101-100000")
+    bench_yml_new = stray("bench.yml-20261105-100000")
+    up_sh = stray("up.sh-20261101-100000")
+    failed = Entry(FOLDER, "incoming-failed-20261031-193314")
+    everything = [lidarr, plex, mc, bench_yml_old, bench_yml_new, up_sh, failed]
+
+    groups = group_entries(everything)
+    assert [(g.stack, g.title) for g in groups if g.kind == DATA] == [
+        ("homelab-samwise", "homelab-samwise/minecraft /data"),
+        ("homelab-test", "homelab-test/bench-media /data/lidarr"),
+        ("homelab-test", "homelab-test/bench-media /data/plexms"),
+    ]
+
+    # Stack filter narrows only to that stack's data (leaves other stacks, files, failed alone).
+    assert deleted(everything, keep=0, stacks=["homelab-test"]) == {lidarr, plex}
+    # stack/service syntax works in -s too.
+    assert deleted(everything, keep=0, services=["homelab-test/bench-media"]) == {lidarr, plex}
+    # Mount filter matches container path (with or without trailing slash) or data key.
+    assert deleted(everything, keep=0, mounts=["/data/lidarr/"]) == {lidarr}
+    assert deleted(everything, keep=0, mounts=["bench-plexms"]) == {plex}
+    # Exact stamped entry path targets that single copy even with default keep=1.
+    assert deleted(everything, keep=1, mounts=["bench-lidarr-20261105-100000"]) == {lidarr}
+    # File filter narrows only to matching deploy files, respecting keep unless stamped.
+    assert deleted(everything, keep=1, files=["bench.yml"]) == {bench_yml_old}
+    assert deleted(everything, keep=0, files=["bench.yml"]) == {bench_yml_old, bench_yml_new}
+    assert deleted(everything, keep=1, files=["bench.yml-20261105-100000"]) == {bench_yml_new}
+    # Combining stack + file takes their union (data from stack AND matching deploy file).
+    assert deleted(everything, keep=0, stacks=["homelab-test"], files=["bench.yml"]) == {
+        lidarr,
+        plex,
+        bench_yml_old,
+        bench_yml_new,
+    }
+
+
 def test_a_shared_entry_goes_only_when_every_group_lets_it() -> None:
     shared_old = data("shared-20261001-100000", ("a", "/data"), ("b", "/data"))
     a_new = data("a-20261101-100000", ("a", "/data"))
@@ -222,7 +274,18 @@ def run_cli(monkeypatch: pytest.MonkeyPatch) -> Any:
     """labctl archive against one node holding OLD and NEW; deletions are recorded, not made."""
     archive = NodeArchive("cirdan", (OLD, NEW))
     removed: list[tuple[str, frozenset[Entry]]] = []
-    monkeypatch.setattr(commands, "_read", lambda targets: ([archive], []))
+
+    def fake_read(
+        targets: tuple[str, ...],
+    ) -> tuple[list[NodeArchive], dict[str, tuple[str, ...]], list[str]]:
+        stacks_by_node: dict[str, tuple[str, ...]] = {}
+        for t in targets:
+            node, _, stack = t.partition("/")
+            prev = stacks_by_node.get(node, ())
+            stacks_by_node[node] = () if (not stack or "" in prev) else (*prev, stack)
+        return [archive], stacks_by_node, []
+
+    monkeypatch.setattr(commands, "_read", fake_read)
     monkeypatch.setattr(commands.Remote, "close_all", lambda names: None)
     monkeypatch.setattr(
         commands,
@@ -283,3 +346,67 @@ def test_a_service_with_nothing_archived_is_an_error(run_cli: Any) -> None:
 
 def test_a_bad_age_is_refused(run_cli: Any) -> None:
     assert run_cli("prune", "cirdan", "--older-than", "soon").exit_code == 2
+
+
+def test_cli_supports_node_stack_mount_and_file_filters(monkeypatch: pytest.MonkeyPatch) -> None:
+    lidarr = data("bench-lidarr-20261105-100000", ("bench-media", "/data/lidarr"), stack="test")
+    plex = data("bench-plexms-20261105-100000", ("bench-media", "/data/plexms"), stack="test")
+    mc = data("minecraft-20261105-100000", ("minecraft", "/data"), stack="prod")
+    bench_yml = stray("bench.yml-20261105-100000")
+    archive = NodeArchive("samwise", (lidarr, plex, mc, bench_yml))
+    removed: list[tuple[str, frozenset[Entry]]] = []
+
+    def fake_read(
+        targets: tuple[str, ...],
+    ) -> tuple[list[NodeArchive], dict[str, tuple[str, ...]], list[str]]:
+        stacks_by_node: dict[str, tuple[str, ...]] = {}
+        for t in targets:
+            node, _, stack = t.partition("/")
+            stacks_by_node[node] = () if not stack else (*stacks_by_node.get(node, ()), stack)
+        return [archive], stacks_by_node, []
+
+    monkeypatch.setattr(commands, "_read", fake_read)
+    monkeypatch.setattr(commands.Remote, "close_all", lambda names: None)
+    monkeypatch.setattr(
+        commands,
+        "prune_archive",
+        lambda found, doomed: removed.append((found.node, frozenset(doomed))),
+    )
+    runner = CliRunner()
+
+    # NODE/STACK filters list and prune to only that stack
+    res = runner.invoke(commands.archive_cmd, ["list", "samwise/test"])
+    assert res.exit_code == 0
+    assert "test/bench-media /data/lidarr" in res.output
+    assert "minecraft" not in res.output and "bench.yml" not in res.output
+
+    res = runner.invoke(commands.archive_cmd, ["prune", "samwise/test", "--keep", "0", "--yes"])
+    assert res.exit_code == 0
+    assert removed == [("samwise", frozenset({lidarr, plex}))]
+    removed.clear()
+
+    # Unknown stack hints available stacks in archive
+    bad_stack = runner.invoke(commands.archive_cmd, ["prune", "samwise/nope", "--yes"])
+    assert bad_stack.exit_code == 1
+    assert "Nothing archived for stack nope on samwise" in bad_stack.output
+    assert "prod, test" in bad_stack.output
+
+    # --mount targets one mount only
+    res = runner.invoke(
+        commands.archive_cmd, ["prune", "samwise", "-m", "/data/lidarr", "--keep", "0", "--yes"]
+    )
+    assert res.exit_code == 0
+    assert removed == [("samwise", frozenset({lidarr}))]
+    removed.clear()
+
+    # --file targets one archived deploy file only
+    res = runner.invoke(
+        commands.archive_cmd, ["prune", "samwise", "-f", "bench.yml", "--keep", "0", "--yes"]
+    )
+    assert res.exit_code == 0
+    assert removed == [("samwise", frozenset({bench_yml}))]
+    removed.clear()
+
+    # Unknown mount / file errors cleanly
+    assert runner.invoke(commands.archive_cmd, ["list", "samwise", "-m", "/nope"]).exit_code == 1
+    assert runner.invoke(commands.archive_cmd, ["list", "samwise", "-f", "nope.yml"]).exit_code == 1

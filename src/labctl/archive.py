@@ -105,11 +105,20 @@ class Entry:
     @property
     def mounts(self) -> tuple[tuple[str, str], ...]:
         """Each (service, container path) it held, as its sidecar says."""
+        return tuple(sorted({(service, target) for _, service, target in self.mount_records}))
+
+    @property
+    def mount_records(self) -> tuple[tuple[str, str, str], ...]:
+        """Each (stack, service, container path) it held, as its sidecar says."""
         mounts = self.sidecar.get("mounts")
         return tuple(
             sorted(
                 {
-                    (str(mount.get("service", "")), str(mount.get("target", "")))
+                    (
+                        str(mount.get("stack", "")),
+                        str(mount.get("service", "")),
+                        str(mount.get("target", "")),
+                    )
                     for mount in (mounts if isinstance(mounts, list) else [])
                     if isinstance(mount, dict)
                 }
@@ -125,6 +134,8 @@ class Group:
     title: str
     entries: tuple[Entry, ...]
     service: str = ""  # the service whose data this is
+    stack: str = ""  # the compose project (stack) whose data this is
+    target: str = ""  # container mount path (DATA) or file name (FILES)
 
 
 @dataclass(frozen=True)
@@ -155,10 +166,10 @@ def group_entries(entries: Iterable[Entry]) -> list[Group]:
 
     Returns:
         list[Group]:
-            Data by service and container path (one entry for each mount it held), then the failed
-            copies, then files by name.
+            Data by stack, service and container path (one entry for each mount it held), then the
+            failed copies, then files by name.
     """
-    data: dict[tuple[str, str], list[Entry]] = {}
+    data: dict[tuple[str, str, str], list[Entry]] = {}
     failed: list[Entry] = []
     files: dict[str, list[Entry]] = {}
     for entry in entries:
@@ -167,15 +178,25 @@ def group_entries(entries: Iterable[Entry]) -> list[Group]:
         elif entry.files:
             files.setdefault(entry.name, []).append(entry)
         else:
-            for mount in entry.mounts or (("", entry.name),):
-                data.setdefault(mount, []).append(entry)
-    groups = [
-        Group(DATA, f"{service} {target}" if service else target, _newest_first(found), service)
-        for (service, target), found in sorted(data.items())
-    ]
+            for record in entry.mount_records or (("", "", entry.name),):
+                data.setdefault(record, []).append(entry)
+    groups = []
+    for (stack, service, target), found in sorted(data.items()):
+        if stack and service:
+            title = f"{stack}/{service} {target}"
+        elif service:
+            title = f"{service} {target}"
+        else:
+            title = target
+        groups.append(
+            Group(DATA, title, _newest_first(found), service=service, stack=stack, target=target)
+        )
     if failed:
         groups.append(Group(FAILED, "failed copies", _newest_first(failed)))
-    groups += [Group(FILES, name, _newest_first(found)) for name, found in sorted(files.items())]
+    groups += [
+        Group(FILES, name, _newest_first(found), target=name)
+        for name, found in sorted(files.items())
+    ]
     return groups
 
 
@@ -183,12 +204,107 @@ def _newest_first(entries: Iterable[Entry]) -> tuple[Entry, ...]:
     return tuple(sorted(entries, key=lambda entry: (entry.stamp, entry.path), reverse=True))
 
 
+def _norm_mount(value: str) -> str:
+    stripped = value.rstrip("/")
+    return stripped or value
+
+
+def _service_matches(group: Group, services: Collection[str]) -> bool:
+    if not group.service:
+        return False
+    if group.service in services:
+        return True
+    return bool(group.stack and f"{group.stack}/{group.service}" in services)
+
+
+def _match_group(
+    group: Group,
+    *,
+    stacks: Collection[str] = (),
+    services: Collection[str] = (),
+    mounts: Collection[str] = (),
+    files: Collection[str] = (),
+) -> tuple[tuple[Entry, ...], frozenset[Entry]]:
+    """
+    Return ``(matched_entries, explicit_entries)`` for ``group`` under the given filters.
+
+    Data filters (``stacks``, ``services``, ``mounts``) narrow ``DATA`` groups with AND semantics;
+    ``files`` narrows ``FILES`` groups. Passing both data filters and ``files`` takes their union.
+    Entries matched by their exact stamped ``entry.path`` are returned in ``explicit_entries`` so
+    ``select`` can target a single copy directly.
+    """
+    has_data_filter = bool(stacks or services or mounts)
+    has_file_filter = bool(files)
+    if not has_data_filter and not has_file_filter:
+        return group.entries, frozenset()
+
+    if group.kind == DATA and has_data_filter:
+        if stacks and group.stack not in stacks:
+            return (), frozenset()
+        if services and not _service_matches(group, services):
+            return (), frozenset()
+        if not mounts:
+            return group.entries, frozenset()
+        wanted = {_norm_mount(m) for m in mounts}
+        if _norm_mount(group.target) in wanted:
+            return group.entries, frozenset()
+        matched: list[Entry] = []
+        explicit: set[Entry] = set()
+        for entry in group.entries:
+            if _norm_mount(entry.name) in wanted:
+                matched.append(entry)
+            elif entry.path in wanted:
+                matched.append(entry)
+                explicit.add(entry)
+        return tuple(matched), frozenset(explicit)
+
+    if group.kind == FILES and has_file_filter:
+        wanted_files = set(files)
+        if group.target in wanted_files:
+            return group.entries, frozenset()
+        matched = [entry for entry in group.entries if entry.path in wanted_files]
+        return tuple(matched), frozenset(matched)
+
+    return (), frozenset()
+
+
+def filter_groups(
+    groups: Sequence[Group],
+    *,
+    stacks: Collection[str] = (),
+    services: Collection[str] = (),
+    mounts: Collection[str] = (),
+    files: Collection[str] = (),
+) -> list[Group]:
+    """Narrow ``groups`` to those matching the given stack/service/mount/file filters."""
+    result: list[Group] = []
+    for group in groups:
+        matched, _ = _match_group(
+            group, stacks=stacks, services=services, mounts=mounts, files=files
+        )
+        if matched:
+            result.append(
+                Group(
+                    group.kind,
+                    group.title,
+                    matched,
+                    service=group.service,
+                    stack=group.stack,
+                    target=group.target,
+                )
+            )
+    return result
+
+
 def select(
     groups: Sequence[Group],
     *,
     keep: int = 1,
     older_than: timedelta | None = None,
+    stacks: Collection[str] = (),
     services: Collection[str] = (),
+    mounts: Collection[str] = (),
+    files: Collection[str] = (),
     now: datetime | None = None,
 ) -> frozenset[Entry]:
     """
@@ -201,15 +317,21 @@ def select(
             The newest entries each group keeps (default: 1). Failed copies keep none.
         older_than (timedelta | None):
             Of those, delete only entries older than this (default: any age).
+        stacks (Collection[str]):
+            Only these stacks' data groups (default: every group).
         services (Collection[str]):
-            Only these services' groups (default: every group).
+            Only these services' data groups (default: every group).
+        mounts (Collection[str]):
+            Only data matching these container mount paths, data keys, or stamped entry paths.
+        files (Collection[str]):
+            Only archived deploy files matching these file names or stamped entry paths.
         now (datetime | None):
             The time ages are measured from (default: now).
 
     Returns:
         frozenset[Entry]:
             What to delete. An entry in several groups goes only when all of them let it go,
-            including groups ``services`` left out.
+            including groups filters left out.
     """
     ref = (
         now.replace(tzinfo=UTC)
@@ -220,9 +342,12 @@ def select(
     doomed: set[Entry] = set()
     spared: set[Entry] = set()
     for group in groups:
-        candidates: tuple[Entry, ...] = ()
-        if not services or group.service in services:
-            candidates = group.entries if group.kind == FAILED else group.entries[keep:]
+        matched, explicit = _match_group(
+            group, stacks=stacks, services=services, mounts=mounts, files=files
+        )
+        matched_set = set(matched)
+        by_keep = group.entries if group.kind == FAILED else group.entries[keep:]
+        candidates = (set(by_keep) & matched_set) | explicit
         for entry in group.entries:
             if entry in candidates and (cutoff is None or entry.when < cutoff):
                 doomed.add(entry)
