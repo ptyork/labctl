@@ -48,12 +48,14 @@ created removed on undo, and a migrate's copy that does not stay is archived as
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import posixpath
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -78,7 +80,7 @@ from labctl.moves import DATA, VOLUME, Move, move_paths
 from labctl.node import Node, NodeError
 from labctl.planner import Migrate, Plan, Remove, Restore, archived_keys
 from labctl.progress import Progress, Step
-from labctl.remote import node_remote, relay
+from labctl.remote import node_remote
 from labctl.repo import tag_name
 from labctl.runtime import NodeRuntime
 from labctl.stack import Snapshot, container_changes, not_up_again, ps_rows
@@ -87,6 +89,7 @@ from labctl.state import (
     Scope,
     Service,
     Stack,
+    data_spec,
     is_volume,
     key_label,
     mount_spec,
@@ -94,6 +97,13 @@ from labctl.state import (
     under,
     volume_key,
     volume_name,
+)
+from labctl.text import human_size
+from labctl.transfer import (
+    PRECOPY_THRESHOLD,
+    format_progress,
+    open_direct_rsync,
+    transfer_data,
 )
 
 logger = logging.getLogger(__name__)
@@ -290,6 +300,10 @@ class Executor:
     before: dict[str, Snapshot] = field(default_factory=dict)
     # True once a failed or interrupted run completed rollback without errors.
     rolled_back: bool = False
+    # Probed sizes (node, data key) -> bytes, used for live progress ETA and pre-copy threshold.
+    sizes: Mapping[tuple[str, str], int] = field(default_factory=dict)
+    # Also re-hash every file on disk on both nodes after transfer (slower; stream hash is default).
+    verify_files: bool = False
 
     @property
     def steps(self) -> Progress:
@@ -489,6 +503,50 @@ class Executor:
 
     ##########################################################################
 
+    def _size_of(self, node: str, root: str, key: str) -> int | None:
+        return self.sizes.get((node, data_spec(root, key)), self.sizes.get((node, key)))
+
+    @staticmethod
+    def _progress_updater(
+        step: Step, total: int | None, started: float, mode: str = ""
+    ) -> Callable[[int], None]:
+        return lambda n: step.update(format_progress(n, total, time.monotonic() - started, mode))
+
+    def _verify_files_match(
+        self,
+        label: str,
+        target_name: str,
+        src_fn: Callable[[], str],
+        dst_fn: Callable[[], str],
+    ) -> int:
+        """Hash files on source and target concurrently and require an exact match."""
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_src = pool.submit(src_fn)
+            f_dst = pool.submit(dst_fn)
+            sent, received = f_src.result(), f_dst.result()
+        if sent != received:
+            raise ApplyError(f"{label}: the copy on {target_name} differs from the source")
+        return len(sent.splitlines())
+
+    def _stop_migrating(
+        self,
+        source: Node,
+        src: NodeWork,
+        running_stacks: Sequence[tuple[str, list[str]]],
+        undo: Undo,
+    ) -> None:
+        for name, services in running_stacks:
+            stack = next(old_stack for old_stack in src.old_stacks if old_stack.name == name)
+            source.log(f"stop {' '.join(services)}")
+            self.steps.note(f"{src.node}: stop {', '.join(services)}")
+            source.compose(src.old_home, stack, "stop", *services)
+            undo.append(
+                (
+                    f"start {' '.join(services)} on {src.node}",
+                    partial(source.compose, src.old_home, stack, "start", *services),
+                )
+            )
+
     def _migrate(
         self,
         nodes: Mapping[str, Node],
@@ -502,58 +560,114 @@ class Executor:
         src_root, dst_root = src.old_appdata, dst.desired.dirs.appdata_dir
         to_target = {old: new for new, old in op.renamed}
         pairs = [(key, to_target.get(key, key)) for key in archived_keys(op.source_data)]
-        # Directory to directory: one tar of them all. A volume on either side: one stream each.
+        # Directory to directory: transferred together. A volume on either side: one stream each.
         keys = [k for k, new in pairs if not is_volume(k) and not is_volume(new)]
         streams = [(k, new) for k, new in pairs if is_volume(k) or is_volume(new)]
         label = f"{', '.join(op.added)} {op.source} → {op.target}"
 
-        # Stop what leaves the source (its data must not change while it is copied); a stack that
-        # is down has nothing running.
         stacks: dict[str, list[str]] = {}
         for service in op.removed:
             stacks.setdefault(src.old_stack_of[service], []).append(service_name(service))
-        for name, services in stacks.items():
-            if name not in src.runtime.running:
-                continue
-            stack = next(old_stack for old_stack in src.old_stacks if old_stack.name == name)
-            source.log(f"stop {' '.join(services)}")
-            self.steps.note(f"{op.source}: stop {', '.join(services)}")
-            source.compose(src.old_home, stack, "stop", *services)
+        running_stacks = [
+            (name, services) for name, services in stacks.items() if name in src.runtime.running
+        ]
+
+        keys_size = sum(self._size_of(op.source, src_root, k) or 0 for k in keys)
+        staging = f".labctl/incoming/{op.source}-{self.stamp}-{index}"
+        staged: list[tuple[str, str]] = []  # (name in staging, target key): put in place below
+        stopped = False
+        keys_copied = False
+
+        # Large running-service migrates: two-pass direct rsync (Pass 1 online, stop, Pass 2 delta)
+        # with a deterministic staging dir so an interrupted Pass 1 resumes cleanly.
+        if keys and running_stacks and keys_size >= PRECOPY_THRESHOLD:
+            sig = hashlib.sha256(",".join(sorted(keys)).encode()).hexdigest()[:12]
+            sync_staging = f".labctl/incoming/sync-{op.source}-{sig}"
+            with open_direct_rsync(
+                source.remote, src_root, keys, target.remote, dst_root, sync_staging
+            ) as rsync_ch:
+                if rsync_ch is not None:
+                    staging = sync_staging
+                    target.log(f"pre-copy {label}")
+                    t0 = rsync_ch.source_epoch()
+                    with self.steps.step(op.target, f"pre-copy {label}") as step:
+                        started = time.monotonic()
+                        done = rsync_ch.sync(
+                            whole_file=True,
+                            on_progress=lambda n: step.update(
+                                format_progress(
+                                    n, keys_size or None, time.monotonic() - started, "direct"
+                                )
+                            ),
+                        )
+                        step.result = f"{human_size(done)} (direct)"
+                    self._stop_migrating(source, src, running_stacks, undo)
+                    stopped = True
+                    undo.append(
+                        (
+                            f"archive the partial copy on {op.target}",
+                            partial(
+                                self._archive_if_there, target, dst_root, staging, "incoming-failed"
+                            ),
+                        )
+                    )
+                    target.log(f"sync {label}")
+                    with self.steps.step(op.target, f"sync {label}") as step:
+                        started = time.monotonic()
+                        delta = rsync_ch.sync(
+                            delete=True,
+                            checksum_since=max(t0 - 2, 0),
+                            on_progress=lambda n: step.update(
+                                format_progress(n, None, time.monotonic() - started, "direct delta")
+                            ),
+                        )
+                        if self.verify_files:
+                            step.update("verifying files")
+                            self._verify_files_match(
+                                f"migrate {label}",
+                                op.target,
+                                lambda: source.checksums(src_root, keys),
+                                lambda: target.checksums(f"{dst_root}/{staging}", keys),
+                            )
+                        step.result = f"{human_size(delta)} delta (direct)"
+                    staged += [(key, to_target.get(key, key)) for key in keys]
+                    keys_copied = True
+
+        if not stopped:
+            self._stop_migrating(source, src, running_stacks, undo)
+            target.log(f"copy {label}")
             undo.append(
                 (
-                    f"start {' '.join(services)} on {op.source}",
-                    partial(source.compose, src.old_home, stack, "start", *services),
+                    f"archive the partial copy on {op.target}",
+                    partial(self._archive_if_there, target, dst_root, staging, "incoming-failed"),
                 )
             )
 
-        # Copy into the target's staging dir (a volume: straight into it), check it arrived intact.
-        staging = f".labctl/incoming/{op.source}-{self.stamp}-{index}"
-        target.log(f"copy {label}")
-        self.steps.note(f"migrate {label}: copying {', '.join(key_label(k) for k, _ in pairs)}")
-        undo.append(
-            (
-                f"archive the partial copy on {op.target}",
-                partial(self._archive_if_there, target, dst_root, staging, "incoming-failed"),
-            )
-        )
-        staged: list[tuple[str, str]] = []  # (name in staging, target key): put in place below
-        if keys:
-            relay(
-                source.remote,
-                docker.tar_out(src_root, *keys, node=source.name),
-                target.remote,
-                docker.tar_in(dst_root, staging, node=target.name),
-            )
-            sent = source.checksums(src_root, keys)
-            received = target.checksums(f"{dst_root}/{staging}", keys)
-            if sent != received:
-                raise ApplyError(
-                    f"migrate {label}: the copy on {op.target} differs from the source"
+        if keys and not keys_copied:
+            with self.steps.step(op.target, f"migrate {label}") as step:
+                started = time.monotonic()
+                result = transfer_data(
+                    source.remote,
+                    src_root,
+                    keys,
+                    target.remote,
+                    dst_root,
+                    staging,
+                    on_progress=lambda n: step.update(
+                        format_progress(n, keys_size or None, time.monotonic() - started)
+                    ),
                 )
-            self.steps.note(
-                f"[green]✓[/] migrate {label}: verified ({len(sent.splitlines())} files)"
-            )
+                if self.verify_files:
+                    step.update("verifying files")
+                    self._verify_files_match(
+                        f"migrate {label}",
+                        op.target,
+                        lambda: source.checksums(src_root, keys),
+                        lambda: target.checksums(f"{dst_root}/{staging}", keys),
+                    )
+                step.result = f"{human_size(result.bytes_transferred)} ({result.mode}, verified)"
             staged += [(key, to_target.get(key, key)) for key in keys]
+
         for key, new_key in streams:
             spec = mount_spec(src_root, key)
             if not self._data_there(source, src_root, key):
@@ -566,24 +680,34 @@ class Executor:
                 self._make_room(
                     target, dst_root, new_key, compose_labels(dst.desired.state, new_key), undo, dst
                 )
-                dest = volume_name(new_key)
-                write = docker.tar_in(dest, node=target.name)
+                dst_spec, dst_folder = volume_name(new_key), ""
+                dest = dst_spec
             else:
                 name = archive_name(key)
+                dst_spec, dst_folder = dst_root, f"{staging}/{name}"
                 dest = f"{dst_root}/{staging}/{name}"
-                write = docker.tar_in(dst_root, f"{staging}/{name}", node=target.name)
                 staged.append((name, new_key))
-            relay(source.remote, docker.tar_out(spec, node=source.name), target.remote, write)
-            sent = source.sums(spec)
-            if sent != target.sums(dest):
-                raise ApplyError(
-                    f"migrate {label}: the copy of {key_label(key)} on {op.target} differs from "
-                    "the source"
+            stream_size = self._size_of(op.source, src_root, key)
+            with self.steps.step(op.target, f"migrate {label} ({key_label(new_key)})") as step:
+                started = time.monotonic()
+                result = transfer_data(
+                    source.remote,
+                    spec,
+                    (),
+                    target.remote,
+                    dst_spec,
+                    dst_folder,
+                    on_progress=self._progress_updater(step, stream_size, started),
                 )
-            self.steps.note(
-                f"[green]✓[/] migrate {label}: {key_label(new_key)} verified "
-                f"({len(sent.splitlines())} files)"
-            )
+                if self.verify_files:
+                    step.update("verifying files")
+                    self._verify_files_match(
+                        f"migrate {label}: {key_label(key)}",
+                        op.target,
+                        lambda s=spec: source.sums(s),  # type: ignore[misc]
+                        lambda d=dest: target.sums(d),  # type: ignore[misc]
+                    )
+                step.result = f"{human_size(result.bytes_transferred)} ({result.mode}, verified)"
 
         # Into place, after whatever is already at the target paths.
         for name, new_key in staged:
@@ -724,20 +848,37 @@ class Executor:
             spec = mount_spec(root, key)
             if op.source == op.node:
                 target.copy(archived, spec)
-            else:
-                relay(
-                    source.remote,
-                    docker.tar_out(archived, node=source.name),
-                    target.remote,
-                    docker.tar_in(spec, node=target.name),
+                sent = source.sums(archived)
+                if sent != target.sums(spec):
+                    raise ApplyError(
+                        f"restore {label}: the copy of {entry} differs from the archive"
+                    )
+                self.steps.note(
+                    f"[green]✓[/] restore {label}: {key_label(key)} verified "
+                    f"({len(sent.splitlines())} files)"
                 )
-            sent = source.sums(archived)
-            if sent != target.sums(spec):
-                raise ApplyError(f"restore {label}: the copy of {entry} differs from the archive")
-            self.steps.note(
-                f"[green]✓[/] restore {label}: {key_label(key)} verified "
-                f"({len(sent.splitlines())} files)"
-            )
+            else:
+                with self.steps.step(op.node, f"restore {label} ({key_label(key)})") as step:
+                    started = time.monotonic()
+                    result = transfer_data(
+                        source.remote,
+                        archived,
+                        (),
+                        target.remote,
+                        spec,
+                        on_progress=self._progress_updater(step, None, started),
+                    )
+                    if self.verify_files:
+                        step.update("verifying files")
+                        self._verify_files_match(
+                            f"restore {label}: {entry}",
+                            op.node,
+                            lambda a=archived: source.sums(a),  # type: ignore[misc]
+                            lambda s=spec: target.sums(s),  # type: ignore[misc]
+                        )
+                    step.result = (
+                        f"{human_size(result.bytes_transferred)} ({result.mode}, verified)"
+                    )
 
     def _archive_volume(
         self,

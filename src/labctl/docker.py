@@ -10,6 +10,7 @@ Docker only, and no interface yet: this is where the runtime seam for Podman sta
 
 from __future__ import annotations
 
+import hashlib
 import shlex
 from collections.abc import Mapping
 
@@ -185,10 +186,24 @@ def compose_volume_labels(project: str, key: str) -> dict[str, str]:
 
 #############################################################################
 
-# Runs file work on a node as root (GNU tar and coreutils). Pinned by digest (multi-arch index).
-HELPER = (
-    "debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3"
-)
+# Embedded Alpine helper image: built lazily once per node (cached in the node's Docker store
+# under its content-hashed tag) unless overridden via helper_image. Gives GNU tar (xattrs, ACLs,
+# sparse), GNU coreutils/findutils, bash, rsync (delta sync + resume), openssh-client, and zstd.
+HELPER_DOCKERFILE = """\
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+RUN apk add --no-cache tar acl attr coreutils findutils bash rsync openssh-client zstd
+"""
+HELPER_TAG = hashlib.sha256(HELPER_DOCKERFILE.encode()).hexdigest()[:12]
+HELPER = f"labctl-helper:{HELPER_TAG}"
+
+# Shell script (run on a node with $1 = HELPER) to build the embedded helper image if absent.
+ENSURE_HELPER = f"""\
+set -e
+if ! docker image inspect "$1" >/dev/null 2>&1; then
+  docker build -q -t "$1" - <<'LABCTL_HELPER_DOCKERFILE' >/dev/null
+{HELPER_DOCKERFILE}LABCTL_HELPER_DOCKERFILE
+fi
+"""
 
 # Configured helper image for this run (override: $LABCTL_HELPER_IMAGE; per-node/shared: node.toml;
 # default: labctl.toml). Unset values fall back to HELPER.
@@ -224,8 +239,81 @@ def helper_image(node: str = "") -> str:
     return _helper_shared or _helper_default or HELPER
 
 
+def helper_is_builtin(node: str = "") -> bool:
+    """Whether ``node`` uses the embedded Alpine helper Dockerfile (built locally on the node)."""
+    return helper_image(node) == HELPER
+
+
 # Ownership and attributes kept on both ends of a copy.
 _TAR = ["--numeric-owner", "--xattrs", "--acls", "--sparse"]
+
+SRC_SHA256_MARK = "@@LABCTL_SRC_SHA256@@"
+DST_SHA256_MARK = "@@LABCTL_DST_SHA256@@"
+
+# Stream a tar archive to stdout while hashing the exact byte stream in RAM (zero extra disk I/O).
+_TAR_OUT_HASHED = f"""\
+set -euo pipefail
+f=$(mktemp -u)
+mkfifo "$f"
+h=$(mktemp)
+trap 'rm -f "$f" "$h"' EXIT
+sha256sum < "$f" > "$h" &
+hp=$!
+tar -C /src {" ".join(_TAR)} -cpf - "$@" | tee "$f"
+wait "$hp"
+printf '{SRC_SHA256_MARK} %s\\n' "$(cut -d' ' -f1 "$h")" >&2
+"""
+
+# Same, with 1-second byte-count progress ticks on stderr (for direct node-to-node transfer).
+_TAR_OUT_HASHED_PROGRESS = f"""\
+set -euo pipefail
+f=$(mktemp -u)
+mkfifo "$f"
+h=$(mktemp)
+trap 'rm -f "$f" "$h"' EXIT
+sha256sum < "$f" > "$h" &
+hp=$!
+tar -C /src {" ".join(_TAR)} -cpf - "$@" | tee "$f" | dd bs=262144 status=progress
+wait "$hp"
+printf '{SRC_SHA256_MARK} %s\\n' "$(cut -d' ' -f1 "$h")" >&2
+"""
+
+# Extract a tar archive from stdin while hashing the exact byte stream in RAM.
+_TAR_IN_HASHED = f"""\
+set -euo pipefail
+f=$(mktemp -u)
+mkfifo "$f"
+h=$(mktemp)
+trap 'rm -f "$f" "$h"' EXIT
+sha256sum < "$f" > "$h" &
+hp=$!
+dst=/dst
+if [ -n "$1" ]; then
+  dst="/dst/$1"
+  mkdir -p "$dst"
+fi
+tee "$f" | tar -C "$dst" {" ".join(_TAR)} -xpf -
+wait "$hp"
+printf '{DST_SHA256_MARK} %s\\n' "$(cut -d' ' -f1 "$h")" >&2
+"""
+
+
+def tar_out_hashed(spec: str, *paths: str, node: str = "", progress: bool = False) -> list[str]:
+    """Stream tar to stdout and emit ``SRC_SHA256_MARK <hex>`` on stderr (in-flight verify)."""
+    names = ["--", *paths] if paths else ["."]
+    script = _TAR_OUT_HASHED_PROGRESS if progress else _TAR_OUT_HASHED
+    return [
+        "docker", "run", "--rm", "-v", f"{spec}:/src:ro", helper_image(node),
+        "bash", "-c", script, "bash", *names,
+    ]  # fmt: skip
+
+
+def tar_in_hashed(spec: str, folder: str = "", *, node: str = "") -> list[str]:
+    """Extract tar from stdin and emit ``DST_SHA256_MARK <hex>`` on stderr (in-flight verify)."""
+    return [
+        "docker", "run", "--rm", "-i", "-v", f"{spec}:/dst", helper_image(node),
+        "bash", "-c", _TAR_IN_HASHED, "bash", folder,
+    ]  # fmt: skip
 
 
 def helper(

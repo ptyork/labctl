@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import posixpath
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
@@ -47,11 +48,43 @@ elif [ -d "$p" ] && [ -z "$(ls -A "$p")" ]; then echo empty
 else echo data; fi
 """
 
-# In the helper, on /x: checksums of every file under the given paths, sorted.
-_SUMS = 'cd /x && find "$@" -type f -exec sha256sum {} + | sort -k2'
+# In the helper, on /x: parallel checksums of every file under the given paths, sorted.
+_SUMS = (
+    'cd /x && find "$@" -type f -print0 | xargs -0 -r -P "$(nproc)" sha256sum | LC_ALL=C sort -k2'
+)
 
 # The same for everything in /x, relative to it.
-_RELATIVE_SUMS = "cd /x && find . -type f -exec sha256sum {} + | sort -k2"
+_RELATIVE_SUMS = (
+    'cd /x && find . -type f -print0 | xargs -0 -r -P "$(nproc)" sha256sum | LC_ALL=C sort -k2'
+)
+
+# Nodes whose embedded helper image was already checked/built in this process.
+_ensured_helpers: set[tuple[str, str]] = set()
+_ensure_lock = threading.Lock()
+
+
+def reset_ensured_helpers() -> None:
+    """Forget which nodes had the helper image checked (used by tests)."""
+    with _ensure_lock:
+        _ensured_helpers.clear()
+
+
+def ensure_helper(remote: Remote) -> None:
+    """Ensure the embedded Alpine helper image is built on ``remote`` (no-op for custom images)."""
+    if not docker.helper_is_builtin(remote.host):
+        return
+    key = (remote.host, docker.HELPER)
+    with _ensure_lock:
+        if key in _ensured_helpers:
+            return
+    try:
+        remote.run_script(docker.ENSURE_HELPER, docker.HELPER)
+    except RemoteError as exc:
+        raise NodeError(
+            f"{remote.host}: failed to build helper image {docker.HELPER}: {exc}"
+        ) from exc
+    with _ensure_lock:
+        _ensured_helpers.add(key)
 
 
 class Node:
@@ -110,6 +143,7 @@ class Node:
 
     def helper(self, root: str, script: str, *args: str, read_only: bool = False) -> str:
         """A script in the helper container (as root), with ``root`` mounted at /x."""
+        ensure_helper(self.remote)
         return self.run(*docker.helper(root, script, *args, read_only=read_only, node=self.name))
 
     def move(self, now: str, new: str) -> Callable[[], object]:
@@ -186,6 +220,7 @@ class Node:
 
     def copy(self, source: str, target: str) -> None:
         """Copy the contents of ``source`` into ``target`` (as root, ownership kept)."""
+        ensure_helper(self.remote)
         self.run(*docker.copy(source, target, node=self.name))
 
     def has_data(self, spec: str) -> bool:

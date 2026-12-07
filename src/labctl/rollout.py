@@ -85,6 +85,7 @@ def roll_out(
     say: Callable[[str], None] = lambda line: None,
     progress: Progress | None = None,
     push: bool = True,
+    verify_files: bool = False,
 ) -> Applied:
     """
     Apply a plan to its nodes; everything is rolled back when a step fails.
@@ -162,6 +163,12 @@ def roll_out(
                 if not computed.same_as(planned):
                     raise ApplyError("The homelab changed since it was planned; run apply again")
                 tree, base = planned.tree, planned.base
+                sizes = {
+                    (node, path): info.size
+                    for node, by_path in computed.probes.items()
+                    for path, info in by_path.items()
+                    if info.size is not None
+                }
                 executor = Executor(
                     say,
                     wait,
@@ -169,6 +176,8 @@ def roll_out(
                     tree=tree,
                     commit_with=lambda: commit_applied(repo, tree, base, message, say),
                     progress=progress,
+                    sizes=sizes,
+                    verify_files=verify_files,
                 )
                 say("")
                 stuck = True  # unlock only once apply succeeds or rolls back cleanly

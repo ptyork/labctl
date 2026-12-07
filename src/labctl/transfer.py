@@ -1,0 +1,712 @@
+"""Fast, verified cross-node data transfers with live progress.
+
+Transfers prefer a direct node-to-node SSH channel (using a single-use ephemeral ed25519 key
+restricted on the target to the exact receive command, with the target's host key verified via the
+controller's existing SSH session) and fall back transparently to a controller-relayed stream if
+direct connectivity or authorized_keys is unavailable.
+
+- Small/offline transfers stream ``tar`` with in-flight SHA-256 verification on both ends (zero
+  extra disk reads).
+- Large running-service migrates use two-pass direct ``rsync`` (Pass 1 online while the service
+  runs, then stop, then Pass 2 delta + targeted ``--checksum`` on files modified during Pass 1)
+  with resumable staging on interruption.
+"""
+
+from __future__ import annotations
+
+import getpass
+import logging
+import os
+import re
+import secrets
+import shlex
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from labctl import docker
+from labctl import node as node_module
+from labctl.remote import Remote, RemoteError
+from labctl.text import human_size
+
+logger = logging.getLogger(__name__)
+
+# Migrates of running services at or above this size use two-pass online pre-copy (Pass 1 while
+# running, stop, Pass 2 delta) when direct rsync is available.
+PRECOPY_THRESHOLD = 256 * 1024 * 1024  # 256 MiB
+CHUNK_SIZE = 256 * 1024  # 256 KiB pump chunks for relayed transfers
+_PROGRESS_INTERVAL = 0.25  # seconds between progress callbacks
+
+_DD_BYTES = re.compile(r"(\d+)\s+bytes\b.*\bcopied\b")
+_RSYNC_BYTES = re.compile(r"^\s*([\d,]+)B?\s+\d+%")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+ProgressCallback = Callable[[int], None]
+
+
+@dataclass(frozen=True)
+class TransferResult:
+    """Outcome of a cross-node transfer."""
+
+    bytes_transferred: int
+    mode: str  # "direct-rsync", "direct-tar", or "relay-tar"
+    sha256: str = ""
+    passes: int = 1
+
+
+def format_progress(done: int, total: int | None, elapsed: float, mode: str = "") -> str:
+    """Human-readable live transfer progress: bytes, rate, ETA, and transport mode."""
+    parts: list[str] = []
+    if total and total > 0:
+        shown = min(done, total)
+        pct = int(shown * 100 / total)
+        parts.append(f"{human_size(shown)} / {human_size(total)} ({pct}%)")
+    else:
+        parts.append(human_size(done))
+    if elapsed >= 0.5 and done > 0:
+        rate = done / elapsed
+        parts.append(f"{human_size(int(rate))}/s")
+        if total and total > done and rate > 0:
+            eta = int((total - done) / rate)
+            parts.append(f"~{_format_duration(eta)} left")
+    summary = " · ".join(parts)
+    return f"{summary} ({mode})" if mode else summary
+
+
+def _format_duration(seconds: int) -> str:
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, rem = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m {rem:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m"
+
+
+def _parse_dd_bytes(line: str) -> int | None:
+    match = _DD_BYTES.search(line)
+    return int(match.group(1)) if match else None
+
+
+def _parse_rsync_bytes(line: str) -> int | None:
+    match = _RSYNC_BYTES.match(line)
+    return int(match.group(1).replace(",", "")) if match else None
+
+
+def _extract_hash(text: str, marker: str) -> str:
+    prefix = marker + " "
+    for line in text.splitlines():
+        if line.startswith(prefix):
+            candidate = line[len(prefix) :].strip().lower()
+            if _HEX64.fullmatch(candidate):
+                return candidate
+    return ""
+
+
+def _clean_errors(text: str) -> str:
+    kept = []
+    for raw in re.split(r"[\r\n]+", text):
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith((docker.SRC_SHA256_MARK, docker.DST_SHA256_MARK)):
+            continue
+        if _DD_BYTES.search(line) or _RSYNC_BYTES.match(line):
+            continue
+        if re.fullmatch(r"\d+\+\d+ records (in|out)", line):
+            continue
+        kept.append(line)
+    return "\n".join(kept[-20:])
+
+
+def ssh_target_info(node: str, explicit_user: str = "") -> tuple[str, int, str]:
+    """Resolve ``(connect_host, port, user)`` for direct SSH to ``node`` using local ssh config."""
+    hostname, port, user = node, 22, ""
+    try:
+        out = subprocess.run(
+            ["ssh", "-G", node], capture_output=True, text=True, stdin=subprocess.DEVNULL
+        ).stdout
+        for line in out.splitlines():
+            key, _, val = line.partition(" ")
+            val = val.strip()
+            if key == "hostname" and val:
+                hostname = val
+            elif key == "port" and val.isdigit():
+                port = int(val)
+            elif key == "user" and val:
+                user = val
+    except OSError:
+        pass
+    connect_host = hostname
+    try:
+        connect_host = socket.gethostbyname(hostname)
+    except OSError:
+        pass
+    resolved_user = explicit_user or user or getpass.getuser()
+    return connect_host, port, resolved_user
+
+
+def _known_hosts_lines(connect_host: str, port: int, host_keys: str) -> str:
+    host_entry = connect_host if port == 22 else f"[{connect_host}]:{port}"
+    lines = []
+    for raw in host_keys.splitlines():
+        parts = raw.strip().split()
+        if len(parts) >= 2:
+            lines.append(f"{host_entry} {parts[0]} {parts[1]}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+@dataclass(frozen=True)
+class DirectSession:
+    """An active ephemeral direct SSH channel from ``source`` to ``target``."""
+
+    source: Remote
+    target: Remote
+    connect_host: str
+    port: int
+    target_user: str
+    src_tmp: str  # directory on source holding id (0600) and known_hosts (0600)
+    dst_folder: str
+
+    def ssh_options(self, key_dir: str | None = None) -> list[str]:
+        """``ssh`` command + flags without destination (for ``rsync -e``)."""
+        base = key_dir if key_dir is not None else self.src_tmp
+        return [
+            "ssh",
+            "-i",
+            f"{base}/id",
+            "-p",
+            str(self.port),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            f"UserKnownHostsFile={base}/known_hosts",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "ConnectTimeout=5",
+        ]
+
+    def ssh_args(self, key_dir: str | None = None) -> list[str]:
+        return [*self.ssh_options(key_dir), "-l", self.target_user, self.connect_host]
+
+
+def _target_wrapper_script(
+    target_spec: str, target_folder: str, target_host: str, mode: Literal["rsync", "tar"]
+) -> str:
+    if mode == "tar":
+        recv_cmd = shlex.join(docker.tar_in_hashed(target_spec, target_folder, node=target_host))
+        return (
+            "#!/bin/sh\n"
+            'if [ "${SSH_ORIGINAL_COMMAND:-}" = "probe" ]; then echo ok; exit 0; fi\n'
+            f"exec {recv_cmd}\n"
+        )
+    helper = shlex.quote(docker.helper_image(target_host))
+    mount = shlex.quote(f"{target_spec}:/dst")
+    folder = shlex.quote(target_folder)
+    inner = shlex.quote('if [ -n "$1" ]; then mkdir -p "/dst/$1"; fi; shift; exec "$@"')
+    return (
+        "#!/bin/sh\n"
+        'if [ "${SSH_ORIGINAL_COMMAND:-}" = "probe" ]; then echo ok; exit 0; fi\n'
+        'case "${SSH_ORIGINAL_COMMAND:-}" in\n'
+        '  "rsync --server "*)\n'
+        '    case "$SSH_ORIGINAL_COMMAND" in\n'
+        "      *[!A-Za-z0-9._/=,+:@\\ -]*) echo 'rejected rsync command' >&2; exit 1 ;;\n"
+        "    esac ;;\n"
+        "  *) echo 'rejected command' >&2; exit 1 ;;\n"
+        "esac\n"
+        "set -f\n"
+        f"exec docker run --rm -i -v {mount} {helper} sh -c {inner} sh {folder} "
+        "$SSH_ORIGINAL_COMMAND\n"
+    )
+
+
+_INSTALL_TARGET_KEY = """\
+set -eu
+marker="$1"
+pubkey="$2"
+wrapper_body="$3"
+wrapper=$(mktemp "$HOME/.labctl-recv.XXXXXX")
+printf '%s' "$wrapper_body" > "$wrapper"
+chmod 700 "$wrapper"
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+touch "$HOME/.ssh/authorized_keys"
+chmod 600 "$HOME/.ssh/authorized_keys"
+printf 'restrict,command="sh %s" %s %s\\n' "$wrapper" "$pubkey" "$marker" \
+  >> "$HOME/.ssh/authorized_keys"
+printf '%s\\n' "$wrapper"
+"""
+
+_CLEANUP_TARGET_KEY = """\
+marker="$1"
+wrapper="$2"
+if [ -n "$wrapper" ]; then rm -f -- "$wrapper"; fi
+if [ -f "$HOME/.ssh/authorized_keys" ]; then
+  tmp=$(mktemp "$HOME/.ssh/.authorized_keys.XXXXXX") || exit 0
+  grep -vF -- "$marker" "$HOME/.ssh/authorized_keys" > "$tmp" || true
+  chmod 600 "$tmp" && mv -f "$tmp" "$HOME/.ssh/authorized_keys"
+fi
+"""
+
+_INSTALL_SOURCE_KEY = """\
+set -eu
+privkey="$1"
+known="$2"
+dir=$(mktemp -d "${TMPDIR:-/tmp}/labctl-direct.XXXXXX")
+chmod 700 "$dir"
+printf '%s' "$privkey" > "$dir/id"
+chmod 600 "$dir/id"
+printf '%s' "$known" > "$dir/known_hosts"
+chmod 600 "$dir/known_hosts"
+printf '%s\\n' "$dir"
+"""
+
+
+@contextmanager
+def open_direct_session(
+    source: Remote,
+    target: Remote,
+    target_spec: str,
+    target_folder: str,
+    mode: Literal["rsync", "tar"],
+) -> Iterator[DirectSession | None]:
+    """Open an ephemeral direct SSH channel from ``source`` to ``target`` (None on fallback)."""
+    if target.local:
+        yield None
+        return
+
+    token = secrets.token_hex(16)
+    marker = f"labctl-ephemeral-{token}"
+    wrapper_path = ""
+    src_tmp = ""
+    try:
+        with tempfile.TemporaryDirectory(prefix="labctl-keygen-") as keydir:
+            key_path = Path(keydir) / "id"
+            gen = subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", marker, "-f", str(key_path)],
+                capture_output=True,
+                text=True,
+            )
+            if gen.returncode != 0:
+                logger.debug("direct transfer skipped: ssh-keygen failed: %s", gen.stderr.strip())
+                yield None
+                return
+            privkey = key_path.read_text(encoding="utf-8")
+            pubkey = (key_path.with_suffix(".pub")).read_text(encoding="utf-8").strip()
+
+        connect_host, port, target_user = ssh_target_info(target.host, target.user)
+        host_keys = target.run_script("cat /etc/ssh/ssh_host_*_key.pub 2>/dev/null || true")
+        known_hosts = _known_hosts_lines(connect_host, port, host_keys)
+        if not known_hosts:
+            logger.debug("direct transfer skipped: no readable host keys on %s", target.host)
+            yield None
+            return
+
+        wrapper_body = _target_wrapper_script(target_spec, target_folder, target.host, mode)
+        wrapper_path = target.run_script(_INSTALL_TARGET_KEY, marker, pubkey, wrapper_body).strip()
+        if not wrapper_path or any(ch in wrapper_path for ch in '"\n\r'):
+            logger.debug("direct transfer skipped: unusable wrapper path on %s", target.host)
+            yield None
+            return
+
+        src_tmp = source.run_script(_INSTALL_SOURCE_KEY, privkey, known_hosts).strip()
+        session = DirectSession(
+            source, target, connect_host, port, target_user, src_tmp, target_folder
+        )
+
+        # Preflight: verify source can reach target:port and authenticate with the ephemeral key.
+        probe_cmd = (
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                "host",
+                "-v",
+                f"{src_tmp}:/key:ro",
+                docker.helper_image(source.host),
+                *session.ssh_args("/key"),
+                "probe",
+            ]
+            if mode == "rsync"
+            else [*session.ssh_args(), "probe"]
+        )
+        probe = source.execute(probe_cmd, "/")
+        if probe.code != 0 or probe.stdout.strip() != "ok":
+            logger.debug(
+                "direct %s %s -> %s preflight failed (%d): %s",
+                mode,
+                source.host,
+                target.host,
+                probe.code,
+                probe.stderr.strip(),
+            )
+            yield None
+            return
+        yield session
+    except (RemoteError, OSError) as exc:
+        logger.debug("direct transfer setup failed (%s -> %s): %s", source.host, target.host, exc)
+        yield None
+    finally:
+        if src_tmp:
+            try:
+                source.run_script('rm -rf -- "$1"', src_tmp)
+            except RemoteError:
+                pass
+        if wrapper_path:
+            try:
+                target.run_script(_CLEANUP_TARGET_KEY, marker, wrapper_path)
+            except RemoteError:
+                pass
+
+
+def _stream_stderr(
+    pipe: object,
+    chunks: list[str],
+    parser: Callable[[str], int | None],
+    on_progress: ProgressCallback | None,
+) -> None:
+    """Drain a process stderr pipe in real time, firing ``on_progress`` on progress ticks."""
+    assert hasattr(pipe, "fileno")
+    fd = pipe.fileno()
+    buf = ""
+    last_emit = 0.0
+    last_val: int | None = None
+    while True:
+        raw = os.read(fd, 4096)
+        if not raw:
+            break
+        text = raw.decode(errors="replace")
+        chunks.append(text)
+        if on_progress is None:
+            continue
+        buf += text
+        parts = re.split(r"[\r\n]", buf)
+        buf = parts.pop()
+        now = time.monotonic()
+        for part in parts:
+            value = parser(part)
+            if value is not None:
+                last_val = value
+                if now - last_emit >= _PROGRESS_INTERVAL:
+                    last_emit = now
+                    on_progress(value)
+    if on_progress is not None:
+        if buf:
+            value = parser(buf)
+            if value is not None:
+                last_val = value
+        if last_val is not None:
+            on_progress(last_val)
+
+
+def _direct_tar(
+    session: DirectSession,
+    src_spec: str,
+    src_paths: Sequence[str],
+    on_progress: ProgressCallback | None,
+) -> TransferResult:
+    tar_cmd = shlex.join(
+        docker.tar_out_hashed(src_spec, *src_paths, node=session.source.host, progress=True)
+    )
+    ssh_cmd = shlex.join([*session.ssh_args(), "tar"])
+    pipeline = f"set -o pipefail; {tar_cmd} | {ssh_cmd}"
+    argv = session.source.argv(f"bash -c {shlex.quote(pipeline)}")
+    logger.debug("direct tar %s -> %s (%s)", session.source.host, session.target.host, src_spec)
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    err_chunks: list[str] = []
+    last_bytes = [0]
+
+    def track(n: int) -> None:
+        last_bytes[0] = n
+        if on_progress is not None:
+            on_progress(n)
+
+    err_thread = threading.Thread(
+        target=_stream_stderr, args=(proc.stderr, err_chunks, _parse_dd_bytes, track), daemon=True
+    )
+    err_thread.start()
+    out_bytes = proc.stdout.read() if proc.stdout else b""
+    err_thread.join()
+    code = proc.wait()
+    stderr = "".join(err_chunks)
+    if proc.stderr:
+        proc.stderr.close()
+    if proc.stdout:
+        proc.stdout.close()
+    if code:
+        errors = _clean_errors(stderr) or out_bytes.decode(errors="replace").strip()
+        raise RemoteError(
+            f"direct copy {session.source.host} → {session.target.host} failed: {errors}"
+        )
+    src_hash = _extract_hash(stderr, docker.SRC_SHA256_MARK)
+    dst_hash = _extract_hash(stderr, docker.DST_SHA256_MARK)
+    if not src_hash or src_hash != dst_hash:
+        s_tag, d_tag = src_hash[:12] or "missing", dst_hash[:12] or "missing"
+        raise RemoteError(
+            f"direct copy {session.source.host} → {session.target.host} failed: "
+            f"stream checksum mismatch ({s_tag} vs {d_tag})"
+        )
+    return TransferResult(last_bytes[0], "direct-tar", sha256=src_hash)
+
+
+def _relay_tar(
+    source: Remote,
+    src_spec: str,
+    src_paths: Sequence[str],
+    target: Remote,
+    dst_spec: str,
+    dst_folder: str,
+    on_progress: ProgressCallback | None,
+) -> TransferResult:
+    read_cmd = docker.tar_out_hashed(src_spec, *src_paths, node=source.host, progress=False)
+    write_cmd = docker.tar_in_hashed(dst_spec, dst_folder, node=target.host)
+    logger.debug("relay tar %s -> %s (%s)", source.host, target.host, src_spec)
+    first = subprocess.Popen(
+        source.argv(shlex.join(read_cmd)),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    second = subprocess.Popen(
+        target.argv(shlex.join(write_cmd)),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    src_err: list[bytes] = []
+    dst_err: list[bytes] = []
+
+    def _drain(stream: object, bucket: list[bytes]) -> None:
+        if stream is not None and hasattr(stream, "read"):
+            bucket.append(stream.read())
+
+    t1 = threading.Thread(target=_drain, args=(first.stderr, src_err), daemon=True)
+    t2 = threading.Thread(target=_drain, args=(second.stderr, dst_err), daemon=True)
+    t1.start()
+    t2.start()
+
+    total = 0
+    last_emit = 0.0
+    assert first.stdout is not None and second.stdin is not None
+    try:
+        while True:
+            chunk = first.stdout.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            try:
+                second.stdin.write(chunk)
+            except BrokenPipeError:
+                break
+            total += len(chunk)
+            if on_progress is not None:
+                now = time.monotonic()
+                if now - last_emit >= _PROGRESS_INTERVAL:
+                    last_emit = now
+                    on_progress(total)
+        if on_progress is not None and total:
+            on_progress(total)
+    finally:
+        first.stdout.close()
+        try:
+            second.stdin.close()
+        except BrokenPipeError:
+            pass
+
+    if second.stdout:
+        second.stdout.read()
+        second.stdout.close()
+    t1.join()
+    t2.join()
+    first_code = first.wait()
+    second_code = second.wait()
+    src_text = b"".join(src_err).decode(errors="replace")
+    dst_text = b"".join(dst_err).decode(errors="replace")
+    if first_code or second_code:
+        errors = _clean_errors(src_text + "\n" + dst_text)
+        raise RemoteError(f"copy {source.host} → {target.host} failed: {errors}")
+    src_hash = _extract_hash(src_text, docker.SRC_SHA256_MARK)
+    dst_hash = _extract_hash(dst_text, docker.DST_SHA256_MARK)
+    if not src_hash or src_hash != dst_hash:
+        raise RemoteError(
+            f"copy {source.host} → {target.host} failed: stream checksum mismatch "
+            f"({src_hash[:12] or 'missing'} vs {dst_hash[:12] or 'missing'})"
+        )
+    return TransferResult(total, "relay-tar", sha256=src_hash)
+
+
+def transfer_data(
+    source: Remote,
+    src_spec: str,
+    src_paths: Sequence[str],
+    target: Remote,
+    dst_spec: str,
+    dst_folder: str = "",
+    *,
+    on_progress: ProgressCallback | None = None,
+    allow_direct: bool = True,
+) -> TransferResult:
+    """Copy ``src_paths`` (or all of ``src_spec``) from ``source`` to ``target`` with in-flight
+    SHA-256 verification and live progress. Tries direct node-to-node SSH first."""
+    node_module.ensure_helper(source)
+    node_module.ensure_helper(target)
+    if allow_direct and not target.local:
+        with open_direct_session(source, target, dst_spec, dst_folder, "tar") as session:
+            if session is not None:
+                return _direct_tar(session, src_spec, src_paths, on_progress)
+    return _relay_tar(source, src_spec, src_paths, target, dst_spec, dst_folder, on_progress)
+
+
+class DirectRsync:
+    """An open direct rsync channel from ``source`` to ``target`` (supports multi-pass sync)."""
+
+    def __init__(
+        self,
+        session: DirectSession,
+        src_spec: str,
+        src_paths: Sequence[str],
+    ) -> None:
+        self.session = session
+        self.src_spec = src_spec
+        self.src_paths = tuple(src_paths)
+
+    def source_epoch(self) -> int:
+        """Current Unix timestamp on ``source`` (used for targeted Pass 2 checksum re-check)."""
+        out = self.session.source.run_script("date +%s").strip()
+        return int(out) if out.isdigit() else int(time.time())
+
+    def sync(
+        self,
+        *,
+        delete: bool = False,
+        whole_file: bool = False,
+        checksum_since: int | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> int:
+        """Run one rsync pass from ``source`` to ``target``; returns bytes transferred."""
+        s = self.session
+        rsh = shlex.join(s.ssh_options("/key"))
+        dst_path = f"/dst/{s.dst_folder}/" if s.dst_folder else "/dst/"
+        dest = f"{s.target_user}@{s.connect_host}:{dst_path}"
+        flags = ["-aHAX", "--numeric-ids", "--sparse", "--info=progress2"]
+        if whole_file:
+            flags.append("--whole-file")
+        if delete:
+            flags.append("--delete")
+        if self.src_paths:
+            flags.append("-R")
+            src_args = ["--", *self.src_paths]
+        else:
+            src_args = ["./"]
+        rsync_cmd = ["rsync", *flags, "-e", rsh, *src_args, dest]
+
+        script_lines = ["set -euo pipefail", "cd /src", shlex.join(rsync_cmd)]
+        if checksum_since is not None:
+            # Re-verify files modified during Pass 1 with --checksum to prevent same-second
+            # mtime torn-read races on active databases (typically only a handful of files).
+            find_targets = shlex.join(self.src_paths) if self.src_paths else "."
+            check_cmd = shlex.join(
+                [
+                    "rsync",
+                    "-aHAX",
+                    "--numeric-ids",
+                    "--sparse",
+                    "--checksum",
+                    "--from0",
+                    "--files-from=$files",
+                    "-e",
+                    rsh,
+                    ".",
+                    dest,
+                ]
+            ).replace("'--files-from=$files'", '--files-from="$files"')
+            script_lines += [
+                "files=$(mktemp)",
+                "trap 'rm -f \"$files\"' EXIT",
+                f'find {find_targets} -type f -newermt "@{checksum_since}" -print0 > "$files"',
+                f'if [ -s "$files" ]; then {check_cmd}; fi',
+            ]
+        inner = "\n".join(script_lines) + "\n"
+        docker_cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "host",
+            "-v",
+            f"{self.src_spec}:/src:ro",
+            "-v",
+            f"{s.src_tmp}:/key:ro",
+            docker.helper_image(s.source.host),
+            "bash",
+            "-c",
+            inner,
+        ]
+        argv = s.source.argv(shlex.join(docker_cmd))
+        logger.debug("direct rsync %s -> %s (%s)", s.source.host, s.target.host, self.src_spec)
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+        last_bytes = [0]
+
+        def track(n: int) -> None:
+            last_bytes[0] = n
+            if on_progress is not None:
+                on_progress(n)
+
+        t_out = threading.Thread(
+            target=_stream_stderr,
+            args=(proc.stdout, out_chunks, _parse_rsync_bytes, track),
+            daemon=True,
+        )
+        t_err = threading.Thread(
+            target=_stream_stderr,
+            args=(proc.stderr, err_chunks, lambda _: None, None),
+            daemon=True,
+        )
+        t_out.start()
+        t_err.start()
+        t_out.join()
+        t_err.join()
+        code = proc.wait()
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+        if code:
+            errors = _clean_errors("".join(err_chunks) + "\n" + "".join(out_chunks))
+            raise RemoteError(f"rsync {s.source.host} → {s.target.host} failed: {errors}")
+        return last_bytes[0]
+
+
+@contextmanager
+def open_direct_rsync(
+    source: Remote,
+    src_spec: str,
+    src_paths: Sequence[str],
+    target: Remote,
+    dst_spec: str,
+    dst_folder: str = "",
+) -> Iterator[DirectRsync | None]:
+    """Open a direct rsync channel from ``source`` to ``target`` (None if direct is unavailable)."""
+    node_module.ensure_helper(source)
+    node_module.ensure_helper(target)
+    with open_direct_session(source, target, dst_spec, dst_folder, "rsync") as session:
+        if session is None:
+            yield None
+            return
+        yield DirectRsync(session, src_spec, src_paths)

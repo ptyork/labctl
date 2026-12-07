@@ -491,11 +491,16 @@ STAGING = ".labctl/incoming/cirdan-20261031-090000-0"
 
 @pytest.fixture
 def relayed(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    from labctl.transfer import TransferResult
+
     copies: list[str] = []
-    monkeypatch.setattr(
-        "labctl.apply.relay",
-        lambda source, read, target, write: copies.append(f"{source.host}->{target.host}"),
-    )
+
+    def fake_transfer(source: Remote, *args: Any, **kwargs: Any) -> TransferResult:
+        target = args[2]
+        copies.append(f"{source.host}->{target.host}")
+        return TransferResult(1024, "direct-tar", sha256="a" * 64)
+
+    monkeypatch.setattr("labctl.apply.transfer_data", fake_transfer)
     return copies
 
 
@@ -503,10 +508,12 @@ class Nodes(dict[str, FakeNode]):
     """One FakeNode per node, each with its own calls."""
 
 
-def run_two(tmp_path: Path, nodes: Nodes, plan: Plan) -> None:
+def run_two(tmp_path: Path, nodes: Nodes, plan: Plan, *, verify_files: bool = False) -> None:
     source = work(tmp_path, node="cirdan", services=(), archive=HEIMDALL.archive)
     target = work(tmp_path, node="aragorn", services=("heimdall",), archive=())
-    executor = Executor(lambda text: None, wait=5, when=datetime(2026, 10, 31, 9, 0))
+    executor = Executor(
+        lambda text: None, wait=5, when=datetime(2026, 10, 31, 9, 0), verify_files=verify_files
+    )
     executor.run(nodes, [target, source], plan)  # type: ignore[arg-type]
 
 
@@ -519,9 +526,10 @@ def test_a_migrate_stops_copies_verifies_places_then_archives_the_source(
     run_two(tmp_path, nodes, Plan(operations=(HEIMDALL,)))
     assert relayed == ["cirdan->aragorn"]
     cirdan, aragorn = nodes["cirdan"].calls, nodes["aragorn"].calls
-    assert cirdan[:2] == [f"compose {HOME} docker stop heimdall", f"checksums {APPDATA} heimdall"]
-    assert aragorn[:3] == [
-        f"checksums {APPDATA}/{STAGING} heimdall",
+    assert cirdan[0] == f"compose {HOME} docker stop heimdall"
+    # Stream SHA-256 verified during transfer: no redundant full-disk checksum pass by default.
+    assert not any(call.startswith("checksums ") for call in cirdan + aragorn)
+    assert aragorn[:2] == [
         f"move {APPDATA}/{STAGING}/heimdall {APPDATA}/heimdall",
         f"helper {APPDATA} {STAGING}",  # empty staging dirs removed
     ]
@@ -540,7 +548,7 @@ def test_a_bad_copy_is_archived_and_the_source_restarted(
     for name, fake in nodes.items():
         fake.remote = Remote(name)  # type: ignore[attr-defined]
     with pytest.raises(ApplyError, match="differs from the source"):
-        run_two(tmp_path, nodes, Plan(operations=(HEIMDALL,)))
+        run_two(tmp_path, nodes, Plan(operations=(HEIMDALL,)), verify_files=True)
     assert source.calls[-1] == f"compose {HOME} docker start heimdall"
     assert target.calls[-1] == (
         f"move {APPDATA}/{STAGING} {APPDATA}/.labctl/archive/incoming-failed-20261031-090000"
@@ -672,11 +680,7 @@ def test_a_volume_migrates_straight_into_the_target_s_volume(
     assert relayed == ["cirdan->aragorn"]
     aragorn = nodes["aragorn"].calls
     assert aragorn[0].startswith("volume create aragorn_db")
-    assert aragorn[1] == "sums aragorn_db"
-    assert nodes["cirdan"].calls[:2] == [
-        f"compose {HOME} docker stop pg",
-        "sums cirdan_db",
-    ]
+    assert nodes["cirdan"].calls[0] == f"compose {HOME} docker stop pg"
     assert "volume rm cirdan_db" in nodes["cirdan"].calls  # archived once aragorn is up
 
 
@@ -718,7 +722,7 @@ def test_a_restore_from_another_node_copies_into_a_new_volume(
     executor.run(nodes, [target], Plan(operations=(restore,)))  # type: ignore[arg-type]
     assert relayed == ["cirdan->aragorn"]
     assert nodes["aragorn"].calls[0].startswith("volume create aragorn_db")
-    assert reader.calls == [f"sums {APPDATA}/.labctl/archive/volume-cirdan_db-20261101-090000"]
+    assert reader.calls == []  # verified in-flight via stream SHA-256
 
 
 # ── Services moving between stacks (real compose) ─────────────────────────────

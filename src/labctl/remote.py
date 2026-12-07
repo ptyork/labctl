@@ -181,10 +181,19 @@ class Remote:
         """``source | sink``; either may be the node's side."""
         logger.debug("%s: %s | %s", self.host, shlex.join(source), shlex.join(sink))
         first = subprocess.Popen(source, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        first_err: list[bytes] = []
+
+        def _drain() -> None:
+            if first.stderr is not None:
+                first_err.append(first.stderr.read())
+
+        drainer = threading.Thread(target=_drain, daemon=True)
+        drainer.start()
         second = subprocess.run(sink, stdin=first.stdout, capture_output=True)
         if first.stdout:
             first.stdout.close()
-        errors = (first.stderr.read() if first.stderr else b"") + second.stderr
+        drainer.join()
+        errors = b"".join(first_err) + second.stderr
         first_code = first.wait()
         if first_code or second.returncode:
             stderr = errors.decode(errors="replace").strip()

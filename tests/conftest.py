@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from labctl.docker import set_helper_images
+from labctl.node import reset_ensured_helpers
 from labctl.remote import Unreachable, set_ssh_users
 from labctl.repo import ConfigRepo
 from labctl.settings import Settings
@@ -58,17 +59,20 @@ def no_node_globals() -> Iterator[None]:
     """Reset process-wide per-node ssh users and helper images around each test."""
     set_ssh_users({})
     set_helper_images()
+    reset_ensured_helpers()
     yield
     set_ssh_users({})
     set_helper_images()
+    reset_ensured_helpers()
 
 
 @pytest.fixture(autouse=True)
 def no_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Tests never reach a real node: collect finds every node unreachable unless a test says
-    otherwise (by replacing read_node)."""
+    otherwise (by replacing read_node), and helper builds are skipped."""
 
     def unreachable(remote: Any, *args: Any) -> Any:
         raise Unreachable(f"{remote.host}: not in tests")
 
     monkeypatch.setattr("labctl.collect.read_node", unreachable)
+    monkeypatch.setattr("labctl.node.ensure_helper", lambda remote: None)

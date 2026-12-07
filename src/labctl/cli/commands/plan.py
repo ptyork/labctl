@@ -88,6 +88,11 @@ def plan_cmd(options: Options, detailed_exitcode: bool = False, **kwargs: Any) -
     is_flag=True,
     help="Commit and tag locally without pushing to the remote.",
 )
+@click.option(
+    "--verify-files",
+    is_flag=True,
+    help="After transferring data, also re-hash every file on disk on both nodes.",
+)
 @DebugOptions().options
 def apply_cmd(
     options: Options,
@@ -96,6 +101,7 @@ def apply_cmd(
     wait: int = 120,
     message: str | None = None,
     no_push: bool = False,
+    verify_files: bool = False,
     **kwargs: Any,
 ) -> None:
     """Plan, then make the nodes named, or 'all', match the lab config. Rolls back if it fails.
@@ -105,7 +111,15 @@ def apply_cmd(
     the changes are committed (the only time labctl commits), each node is tagged
     applied/<node>/<timestamp>, and the branch and tags are pushed (unless --no-push is given).
     """
-    _run(options, dry_run=dry_run, yes=yes, wait=wait, message=message, push=not no_push)
+    _run(
+        options,
+        dry_run=dry_run,
+        yes=yes,
+        wait=wait,
+        message=message,
+        push=not no_push,
+        verify_files=verify_files,
+    )
 
 
 def _run(
@@ -115,6 +129,7 @@ def _run(
     wait: int = 120,
     message: str | None = None,
     push: bool = True,
+    verify_files: bool = False,
 ) -> bool:
     """plan → (confirm) → lock → plan again → apply → commit → unlock → tag.
 
@@ -178,6 +193,7 @@ def _run(
             console.print,
             Progress(console.print, console),
             push=push,
+            verify_files=verify_files,
         )
         render_applied(applied, repo.root)
         render_port_moves(planned.port_moves, "Published ports that changed")

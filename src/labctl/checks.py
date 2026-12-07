@@ -26,6 +26,7 @@ from enum import Enum
 from pathlib import PurePosixPath
 
 from labctl import docker
+from labctl import node as node_module
 from labctl.bundle import Desired
 from labctl.envfile import PLACEHOLDER_PREFIX
 from labctl.layout import archive_path
@@ -516,10 +517,11 @@ def _probe_as_root(remote: Remote, paths: Sequence[tuple[str, str]]) -> dict[str
             inside = "/x" if rel == "." else f"/x/{rel}"
             mapping[inside] = path
             args.append(f"{mode}:{inside}")
+        node_module.ensure_helper(remote)
         res = execute(
             docker.helper(root, _PROBE, *args, read_only=True, node=remote.host), "/", remote
         )
-    except RemoteError as exc:
+    except (RemoteError, node_module.NodeError) as exc:
         logger.debug("%s: root probe fallback failed: %s", remote.host, exc)
         return {}
     if res.code != 0:
