@@ -166,9 +166,10 @@ def test_preview_env_merges_shared_then_node_and_expands(tmp_path: Path) -> None
         "DEPLOY_DIR": "/data",
     }
     assert preview_env(tmp_path, "nowhere") == {"TZ": "UTC", "APPDATA_DIR": "/srv"}
+    (tmp_path / "_shared" / "common.env").write_text("TZ=UTC\nNODE_NAME=_NODE_NAME_\n")
     (tmp_path / "cirdan" / "node.env").write_text("DEPLOY_DIR=/srv/${NODE_NAME}\n")
     assert preview_env(tmp_path, "cirdan")["DEPLOY_DIR"] == "/srv/cirdan"
-    assert "NODE_NAME" not in preview_env(tmp_path, "cirdan")
+    assert preview_env(tmp_path, "cirdan")["NODE_NAME"] == "cirdan"
 
 
 def test_node_toml_reads_and_merges_shared_defaults(tmp_path: Path) -> None:

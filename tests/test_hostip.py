@@ -41,48 +41,22 @@ def test_host_ip_marker() -> None:
         compile_env("cirdan", shared, {}, Secrets(), [])
 
 
-def test_builtin_host_ip_and_node_name() -> None:
-    calls: list[str] = []
-
-    def lookup() -> str:
-        calls.append("asked")
-        return "10.11.12.51"
-
-    # Unused built-ins are not injected and do not trigger an IP lookup.
-    unused = compile_env("node-a", [], {"TZ": "UTC"}, Secrets(), ["TZ"], host_ip=lookup)
-    assert "HOST_IP" not in unused.values and "NODE_NAME" not in unused.values and calls == []
-
-    # Referenced in compose or another env var: auto-populated without prompting.
-    env = compile_env(
-        "node-a",
-        [{"ALLOWED": "${NODE_NAME}.local,http://${HOST_IP}:8080"}],
-        {},
-        Secrets(),
-        ["HOST_IP", "NODE_NAME"],
-        host_ip=lookup,
-    )
+def test_node_name_marker_and_no_implicit_builtins() -> None:
+    # _NODE_NAME_ works for any variable name and expands inside other env values.
+    shared = [{"NODE_NAME": "_NODE_NAME_", "ALLOWED": "${NODE_NAME}.local"}]
+    env = compile_env("node-a", shared, {}, Secrets(), ["NODE_NAME"])
     assert env.placeholders == ()
-    assert env.values["HOST_IP"] == "10.11.12.51"
     assert env.values["NODE_NAME"] == "node-a"
-    assert env.values["ALLOWED"] == "node-a.local,http://10.11.12.51:8080"
-    assert env.host_ip == "10.11.12.51" and calls == ["asked"]
+    assert env.values["ALLOWED"] == "node-a.local"
 
-    # Explicit overrides in node.env win (and skip IP lookup).
-    calls.clear()
-    overridden = compile_env(
-        "node-a",
-        [],
-        {"HOST_IP": "10.0.0.99", "NODE_NAME": "custom"},
-        Secrets(),
-        ["HOST_IP", "NODE_NAME"],
-        host_ip=lookup,
-    )
-    assert overridden.values["HOST_IP"] == "10.0.0.99"
+    # A literal override in node.env wins.
+    overridden = compile_env("node-a", shared, {"NODE_NAME": "custom"}, Secrets(), ["NODE_NAME"])
     assert overridden.values["NODE_NAME"] == "custom"
-    assert calls == []
+    assert overridden.values["ALLOWED"] == "custom.local"
 
-    with pytest.raises(EnvError, match="HOST_IP is referenced"):
-        compile_env("node-a", [], {}, Secrets(), ["HOST_IP"])
+    # Undeclared HOST_IP / NODE_NAME are NOT auto-injected (no hidden magic variable names).
+    missing = compile_env("node-a", [], {}, Secrets(), ["HOST_IP", "NODE_NAME"])
+    assert missing.placeholders == ("HOST_IP", "NODE_NAME")
 
 
 def test_the_local_node_runs_without_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

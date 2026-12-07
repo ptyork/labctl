@@ -13,7 +13,7 @@ from rich.panel import Panel
 from labctl import __version__
 from labctl.click import DebugOptions
 from labctl.console import console
-from labctl.envfile import HOST_IP, HOST_IP_VAR, parse_env, preview_env
+from labctl.envfile import HOST_IP, parse_env, preview_env
 from labctl.hostip import node_address
 from labctl.repo import ConfigRepo, RepoError
 from labctl.settings import Settings, SettingsError, config_file
@@ -68,9 +68,7 @@ def status_cmd(**kwargs: Any) -> None:
         for path in sorted((settings.nodes_dir / "_shared").glob("*.env"))
         for key, value in parse_env(path.read_text(encoding="utf-8")).items()
     }
-    host_ip_vars = sorted(
-        {HOST_IP_VAR, *(key for key, value in shared_env.items() if value == HOST_IP)}
-    )
+    host_ip_vars = sorted(key for key, value in shared_env.items() if value == HOST_IP)
     node_rows = []
     notes = []
     for node in nodes:

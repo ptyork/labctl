@@ -229,9 +229,10 @@ def test_node_toml_is_never_copied_into_bundle(repo: Settings, tmp_path: Path) -
 
 
 @needs_docker
-def test_builtin_node_name_and_host_ip_resolve_without_node_env_entries(
-    repo: Settings, tmp_path: Path
-) -> None:
+def test_node_name_and_host_ip_sentinels_resolve_in_bundle(repo: Settings, tmp_path: Path) -> None:
+    shared = repo.nodes_dir / "_shared"
+    shared.mkdir(parents=True, exist_ok=True)
+    (shared / "common.env").write_text("TZ=UTC\nHOST_IP=_HOST_IP_\nNODE_NAME=_NODE_NAME_\n")
     desired = resolve(
         repo,
         tmp_path,

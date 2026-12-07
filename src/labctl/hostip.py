@@ -1,4 +1,4 @@
-"""A node's IP address: for built-in `HOST_IP` / `_HOST_IP_` env values, and for `labctl status`.
+"""A node's IP address: for `_HOST_IP_` values in env files, and for `labctl status`.
 
 - A remote node: the address ssh connects to (its HostName from ~/.ssh/config, then DNS). That is
   the address the node is reached at; a node reached over another network (Tailscale, a VPN) needs
@@ -35,8 +35,8 @@ def host_ip(remote: Remote) -> str:
     if not address:
         how = "no default route" if remote.local else "its ssh host name does not resolve"
         raise EnvError(
-            f"{remote.host}: cannot find the node's address for HOST_IP ({how}); set it in "
-            f"nodes/{remote.host}/node.env instead"
+            f"{remote.host}: cannot find the node's address for _HOST_IP_ ({how}); set the "
+            f"variable in nodes/{remote.host}/node.env instead"
         )
     return address
 
