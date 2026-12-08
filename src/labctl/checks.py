@@ -200,6 +200,8 @@ def check_paths(
             case Add(service, node) | Update(service, node):
                 for path in _outside_root(desired[node], service):
                     want(node, path, "-")
+                for path in _devices(desired[node], service):
+                    want(node, path, "-")
                 if isinstance(op, Add):
                     for path in _data_paths(desired[node], service):
                         want(node, path, "S")
@@ -208,6 +210,8 @@ def check_paths(
             case Migrate(_, source, target, _, added):
                 for service in added:
                     for path in _outside_root(desired[target], service):
+                        want(target, path, "-")
+                    for path in _devices(desired[target], service):
                         want(target, path, "-")
                     for path in _data_paths(desired[target], service):
                         want(target, path, "S")
@@ -661,19 +665,35 @@ def _findings_for(
         for path in _outside_root(desired[node], service):
             p = info(node, path)
             if p and p.kind in ("missing", "broken"):
+                what = "is a broken symlink" if p.kind == "broken" else "does not exist"
                 found.append(
                     Finding(
-                        Level.WARN,
+                        Level.BLOCK,
                         node,
                         service,
-                        f"{path} does not exist; nothing creates it (Docker would make an empty "
+                        f"{path} {what}; nothing creates it (Docker would make an empty "
                         "root-owned directory)",
+                    )
+                )
+
+    def missing_devices(node: str, service: str) -> None:
+        for path in _devices(desired[node], service):
+            p = info(node, path)
+            if p and p.kind in ("missing", "broken"):
+                what = "is a broken symlink" if p.kind == "broken" else "does not exist"
+                found.append(
+                    Finding(
+                        Level.BLOCK,
+                        node,
+                        service,
+                        f"device {path} {what} on {node}",
                     )
                 )
 
     match op:
         case Add(service, node):
             missing_outside(node, service)
+            missing_devices(node, service)
             for path in _data_paths(desired[node], service):
                 p = info(node, path)
                 if p and p.has_data:
@@ -698,10 +718,12 @@ def _findings_for(
                     )
         case Update(service, node):
             missing_outside(node, service)
+            missing_devices(node, service)
         case Migrate(_, source, target, removed, added):
             seen: set[str] = set()
             for service in added:
                 missing_outside(target, service)
+                missing_devices(target, service)
             for path in migrate_source_paths(op, desired, recorded):
                 p = info(source, path)
                 if path in seen or not p or p.has_data or p.kind == "unreadable":
@@ -838,13 +860,42 @@ def _binds(desired: Desired, service: str) -> list[str]:
     return sources
 
 
+def _in_bundle(desired: Desired, path: str) -> bool:
+    """Whether ``path`` is inside DEPLOY_DIR and provided by the bundle apply is about to upload."""
+    deploy = PurePosixPath(desired.dirs.deploy_dir)
+    target = PurePosixPath(path)
+    if not target.is_relative_to(deploy):
+        return False
+    if target == deploy:
+        return True
+    rel = target.relative_to(deploy).as_posix()
+    return rel in desired.files or any(f.startswith(rel + "/") for f in desired.files)
+
+
 def _outside_root(desired: Desired, service: str) -> list[str]:
     roots = desired.dirs.root_paths
     return [
         s
         for s in _binds(desired, service)
         if not any(PurePosixPath(s).is_relative_to(root) for root in roots)
+        and not _in_bundle(desired, s)
     ]
+
+
+def _devices(desired: Desired, service: str) -> list[str]:
+    """Host paths of ``devices:`` entries (``/dev/dri``, ``/dev/net/tun``, ...)."""
+    definition = desired.service_config(service)
+    sources: list[str] = []
+    for device in definition.get("devices") or []:
+        if isinstance(device, Mapping):
+            source = device.get("source")
+        elif isinstance(device, str):
+            source = device.split(":", 1)[0]
+        else:
+            source = None
+        if isinstance(source, str) and source and source not in sources:
+            sources.append(source)
+    return sources
 
 
 def _volume_keys(desired: Desired, service: str) -> list[str]:

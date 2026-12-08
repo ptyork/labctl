@@ -106,12 +106,12 @@ def test_migrate_probes_source_with_sizes_and_target(fake_probe: FakeProbe) -> N
     assert results["frodo"][f"{ROOT_A}/plexms"].size == 42 * 1024**3
 
 
-def test_migrate_warns_about_missing_paths(fake_probe: FakeProbe) -> None:
+def test_migrate_blocks_on_missing_outside_paths(fake_probe: FakeProbe) -> None:
     findings, _ = check_paths([PLEX_MOVE], DESIRED, RECORDED)
     nothing_creates = "does not exist; nothing creates it (Docker would make an empty root-owned "
     assert messages(findings) == [
-        (Level.WARN, "cirdan", f"/mnt/media/TV {nothing_creates}directory)"),
-        (Level.WARN, "cirdan", f"/var/run/docker.sock {nothing_creates}directory)"),
+        (Level.BLOCK, "cirdan", f"/mnt/media/TV {nothing_creates}directory)"),
+        (Level.BLOCK, "cirdan", f"/var/run/docker.sock {nothing_creates}directory)"),
         (Level.WARN, "frodo", f"{ROOT_A}/plexms is missing on the source: nothing to copy"),
     ]
 
@@ -449,3 +449,84 @@ def test_known_probes_skips_du_when_kind_matches_and_detects_disappearance(
     findings3, third = check_paths([PLEX_MOVE], DESIRED, RECORDED, known_probes=first)
     assert third["frodo"][src_path].kind == "missing"
     assert any("is missing on the source" in f.message for f in findings3)
+
+
+def test_missing_devices_block_and_present_devices_pass(fake_probe: FakeProbe) -> None:
+    desired_dev = {
+        "cirdan": Desired(
+            "cirdan",
+            Path("/tmp/cirdan"),
+            CompiledEnv(values={"DEPLOY_DIR": "/srv/docker", "APPDATA_DIR": ROOT_B}),
+            {
+                "homelab": {
+                    "services": {
+                        "plex": {
+                            "volumes": [{"type": "bind", "source": f"{ROOT_B}/plexms"}],
+                            "devices": [
+                                {"source": "/dev/dri", "target": "/dev/dri", "permissions": "rwm"},
+                                "/dev/net/tun:/dev/net/tun",
+                            ],
+                        }
+                    }
+                }
+            },
+            NodeState.of("cirdan", Service("plex", ("plexms",), stack="homelab")),
+            {},
+        )
+    }
+
+    # Both devices missing -> BLOCK.
+    findings, _ = check_paths([Add("homelab/plex", "cirdan")], desired_dev, {"cirdan": None})
+    assert messages(findings) == [
+        (Level.BLOCK, "cirdan", "device /dev/dri does not exist on cirdan"),
+        (Level.BLOCK, "cirdan", "device /dev/net/tun does not exist on cirdan"),
+    ]
+    assert ("/dev/dri", "-") in fake_probe.asked["cirdan"]
+    assert ("/dev/net/tun", "-") in fake_probe.asked["cirdan"]
+
+    # Directory (/dev/dri) + char device (kind="other" for /dev/net/tun) -> pass cleanly.
+    fake_probe["cirdan"]["/dev/dri"] = PathInfo("dir")
+    fake_probe["cirdan"]["/dev/net/tun"] = PathInfo("other")
+    findings, _ = check_paths([Add("homelab/plex", "cirdan")], desired_dev, {"cirdan": None})
+    assert findings == []
+
+    # Broken symlink device -> BLOCK.
+    fake_probe["cirdan"]["/dev/net/tun"] = PathInfo("broken")
+    findings, _ = check_paths([Update("homelab/plex", "cirdan")], desired_dev, {"cirdan": None})
+    assert messages(findings) == [
+        (Level.BLOCK, "cirdan", "device /dev/net/tun is a broken symlink on cirdan"),
+    ]
+
+
+def test_bundle_files_under_deploy_dir_do_not_block_missing_outside(fake_probe: FakeProbe) -> None:
+    desired_bundle = {
+        "cirdan": Desired(
+            "cirdan",
+            Path("/tmp/cirdan"),
+            CompiledEnv(values={"DEPLOY_DIR": "/srv/docker", "APPDATA_DIR": ROOT_B}),
+            {
+                "homelab": {
+                    "services": {
+                        "caddy": {
+                            "volumes": [
+                                {
+                                    "type": "bind",
+                                    "source": "/srv/docker/apps/caddy/Caddyfile",
+                                },
+                                {"type": "bind", "source": "/srv/docker/apps/caddy"},
+                                {"type": "bind", "source": "/srv/docker/not-in-bundle.conf"},
+                            ],
+                        }
+                    }
+                }
+            },
+            NodeState.of("cirdan", Service("caddy", (), stack="homelab")),
+            {"apps/caddy/Caddyfile": "sha256-abc"},
+        )
+    }
+    findings, _ = check_paths([Add("homelab/caddy", "cirdan")], desired_bundle, {"cirdan": None})
+    # Bundle-provided file and its directory are skipped; only non-bundle path blocks.
+    assert fake_probe.asked["cirdan"] == [("/srv/docker/not-in-bundle.conf", "-")]
+    assert len(findings) == 1
+    assert findings[0].level is Level.BLOCK
+    assert "/srv/docker/not-in-bundle.conf" in findings[0].message
