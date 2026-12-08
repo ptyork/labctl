@@ -18,6 +18,9 @@ Validator = Callable[[str], str | None]
 
 # The controls' key hints, in the terminal's own white rather than get_rich's grey.
 _STYLES = {"footer_style": "white", "border_style": "white"}
+# High-contrast secondary text (well above grey60; never dim on dark backgrounds).
+SECONDARY = "grey70"
+VALUE = "bright_white"
 
 
 def rows(pairs: Sequence[tuple[str, str]]) -> list[str]:
@@ -57,7 +60,7 @@ def choose_action(
     is ``None`` when ``options`` is empty), or ``(None, None)`` on Esc.
     """
     empty = not options
-    choices = [escape(empty_label)] if empty else list(options)
+    choices = [f"[{SECONDARY}]{escape(empty_label)}[/]"] if empty else list(options)
     clamped = 0 if empty else max(0, min(selected, len(choices) - 1))
     triggered: list[tuple[str, int | None]] = []
 
