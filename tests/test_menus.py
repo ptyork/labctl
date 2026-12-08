@@ -248,6 +248,7 @@ def test_add_node_dialog_adds_node_in_one_dialog(
         }
 
     monkeypatch.setattr(menu, "run_dialog", fake_dialog)
+    monkeypatch.setattr(settings_mod, "in_ssh_config", lambda host: True)
     monkeypatch.setattr(settings_mod, "check_new_node", lambda s, n: Checked(n))
     settings_mod._add_node_dialog(Settings(lab_config=repo, config_dir=tmp_path), ["cirdan"])
 
@@ -257,3 +258,91 @@ def test_add_node_dialog_adds_node_in_one_dialog(
     assert (repo / "nodes" / "gaga" / "node.env").is_file()
     own = read_node_override(repo / "nodes", "gaga")
     assert own.ssh_user == "admin" and own.helper_image == "my/helper:1"
+
+
+def test_add_node_dialog_warns_and_loops_on_missing_ssh_or_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from labctl.cli.commands import settings as settings_mod
+    from labctl.remote import RemoteError, in_ssh_config
+    from labctl.settings import Settings
+    from labctl.validate import Checked
+
+    # Verify in_ssh_config parses Host entries and ignores catch-all Host *.
+    ssh_cfg = tmp_path / "ssh_config"
+    ssh_cfg.write_text("Host *\n  User paul\n\nHost cirdan\n  HostName 10.0.0.5\n")
+    assert in_ssh_config("cirdan", ssh_cfg) is True
+    assert in_ssh_config("gaga", ssh_cfg) is False
+
+    repo = tmp_path / "repo"
+    (repo / "nodes" / "_shared").mkdir(parents=True)
+    (repo / "nodes" / "cirdan").mkdir(parents=True)
+    (repo / "nodes" / "cirdan" / "docker-compose.yml").write_text("services: {}\n")
+    (repo / "nodes" / "cirdan" / "node.env").write_text(
+        "DEPLOY_DIR=/srv/docker\nAPPDATA_DIR=/srv/app\n"
+    )
+    (repo / ".git").mkdir()
+
+    # 1) Missing from ssh config: No returns to dialog; Yes does blank add.
+    dialog_calls: list[str] = []
+    answers = iter([False, True])
+
+    def fake_dialog(
+        title: str, fields: Sequence[menu.FormField], **kwargs: object
+    ) -> dict[str, str | bool]:
+        dialog_calls.append(next(f.default for f in fields if f.key == "name"))
+        return {
+            "name": "gaga",
+            "DEPLOY_DIR": "/srv/docker",
+            "APPDATA_DIR": "/srv/app",
+            "ssh_user": "",
+            "helper_image": "",
+            "import_stacks": True,
+        }
+
+    warnings: list[str] = []
+
+    def fake_confirm(prompt: str, **kwargs: object) -> bool:
+        warnings.append(str(kwargs.get("header", "")))
+        return next(answers)
+
+    monkeypatch.setattr(menu, "run_dialog", fake_dialog)
+    monkeypatch.setattr(menu, "confirm", fake_confirm)
+    monkeypatch.setattr(settings_mod, "in_ssh_config", lambda host: False)
+    monkeypatch.setattr(settings_mod, "check_new_node", lambda s, n: Checked(n))
+    settings_mod._add_node_dialog(Settings(lab_config=repo, config_dir=tmp_path), ["cirdan"])
+
+    assert dialog_calls == ["", "gaga"]  # returned to dialog with entered name preserved
+    assert len(warnings) == 2 and "not found in ~/.ssh/config" in warnings[0]
+    assert (repo / "nodes" / "gaga" / "node.env").is_file()
+
+    # 2) In ssh config, import=True, unreachable: No returns to dialog, Esc cancels without adding.
+    dialog_rounds = iter(
+        [
+            {
+                "name": "downhost",
+                "DEPLOY_DIR": "/srv/docker",
+                "APPDATA_DIR": "/srv/app",
+                "ssh_user": "",
+                "helper_image": "",
+                "import_stacks": True,
+            },
+            None,
+        ]
+    )
+    monkeypatch.setattr(menu, "run_dialog", lambda *a, **kw: next(dialog_rounds))
+    monkeypatch.setattr(settings_mod, "in_ssh_config", lambda host: True)
+    monkeypatch.setattr(
+        settings_mod,
+        "read_host",
+        lambda name: (_ for _ in ()).throw(RemoteError("connection refused")),
+    )
+    warnings.clear()
+    monkeypatch.setattr(
+        menu,
+        "confirm",
+        lambda prompt, **kw: (warnings.append(str(kw.get("header", ""))), False)[1],
+    )
+    settings_mod._add_node_dialog(Settings(lab_config=repo, config_dir=tmp_path), ["cirdan"])
+    assert len(warnings) == 1 and "not reachable" in warnings[0]
+    assert not (repo / "nodes" / "downhost").exists()

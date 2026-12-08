@@ -25,7 +25,7 @@ from labctl.click import AliasedGroup
 from labctl.compose import ComposeError
 from labctl.console import console
 from labctl.envfile import node_env_file, read_sources, update_node_vars
-from labctl.remote import Remote, RemoteError, use_ssh_user
+from labctl.remote import Remote, RemoteError, in_ssh_config, use_ssh_user
 from labctl.repo import ConfigRepo, RepoError, check_removable, delete_node_folder
 from labctl.settings import (
     DEFAULT_MANAGED_DIRS,
@@ -462,7 +462,9 @@ def _node_form_fields(
     ssh_user: str,
     helper_image: str,
     existing_nodes: list[str] | None = None,
+    node_name: str = "",
     include_import: bool = False,
+    import_default: bool = True,
 ) -> list[menu.FormField]:
     """Shared form fields for both adding and editing a node."""
     fields: list[menu.FormField] = []
@@ -471,7 +473,7 @@ def _node_form_fields(
             menu.FormField(
                 "name",
                 "Node Name",
-                default="",
+                default=node_name,
                 validators=[_node_validator(existing_nodes)],
             )
         )
@@ -516,7 +518,7 @@ def _node_form_fields(
                 "import_stacks",
                 "Import running stacks?",
                 is_bool=True,
-                default_bool=True,
+                default_bool=import_default,
             )
         )
     return fields
@@ -528,88 +530,126 @@ def _add_node_dialog(repo: Settings, others: list[str]) -> None:
     managed_vars = repo.managed_dirs
     shared_sources, _ = read_sources(nodes_dir, "_new")
     shared_env = {k: v for values in shared_sources for k, v in values.items()}
-    deploy_suggestion = suggest_deploy_dir(nodes_dir, others, None)
-    managed_suggestions = {
+    name_val = ""
+    deploy_val = suggest_deploy_dir(nodes_dir, others, None)
+    managed_vals = {
         var: suggest_managed_dir(
             nodes_dir,
             others,
             None,
-            deploy_suggestion,
+            deploy_val,
             var,
             is_primary=(idx == 0),
             shared_default=shared_env.get(var, ""),
         )
         for idx, var in enumerate(managed_vars)
     }
-    fields = _node_form_fields(
-        managed_vars,
-        deploy=deploy_suggestion,
-        managed_values=managed_suggestions,
-        ssh_user="",
-        helper_image="",
-        existing_nodes=others,
-        include_import=True,
-    )
-    answer = menu.run_dialog(
-        "Add Node",
-        fields,
-        header=(
-            "Tab/Shift+Tab move between fields. Leave SSH User and Docker Helper Image "
-            "blank to use defaults."
-        ),
-        width=menu.SETTINGS_WIDTH,
-    )
-    if answer is None:
-        return
-    name = str(answer["name"])
-    deploy = str(answer[DEPLOY])
-    chosen_managed = {var: str(answer[var]) for var in managed_vars}
-    ssh_user = str(answer["ssh_user"])
-    helper_image = str(answer["helper_image"])
-    do_import = bool(answer.get("import_stacks", True))
-
-    folder = nodes_dir / name
-    if folder.exists() and any(folder.iterdir()):
-        console.print(f"[red]✗ {escape(str(folder))} already exists[/]")
-        return
-
+    ssh_val = ""
+    helper_val = ""
+    import_val = True
     shared_cfg = read_shared_node_config(nodes_dir)
-    use_ssh_user(name, ssh_user or shared_cfg.ssh_user)
-    try:
-        host = None
-        if do_import:
-            try:
-                host = read_host(name)
-            except RemoteError as exc:
-                console.print(
-                    f"[yellow]![/] {escape(name)}: not reachable ({escape(str(exc))}); "
-                    "adding empty node"
-                )
-        try:
-            added = add_node(
-                repo,
-                name,
-                deploy,
-                chosen_managed[managed_vars[0]],
-                host,
-                others,
-                _ask_secrets,
-                ssh_user,
-                managed_dirs=chosen_managed,
-            )
-            if helper_image:
-                write_node_config(
-                    nodes_dir,
-                    name,
-                    NodeConfig(ssh_user=ssh_user, helper_image=helper_image),
-                )
-        except (RemoteError, ComposeError, click.ClickException) as exc:
-            console.print(f"[red]✗ {escape(str(exc))}[/]")
+
+    while True:
+        fields = _node_form_fields(
+            managed_vars,
+            deploy=deploy_val,
+            managed_values=managed_vals,
+            ssh_user=ssh_val,
+            helper_image=helper_val,
+            existing_nodes=others,
+            node_name=name_val,
+            include_import=True,
+            import_default=import_val,
+        )
+        answer = menu.run_dialog(
+            "Add Node",
+            fields,
+            header=(
+                "Tab/Shift+Tab move between fields. Leave SSH User and Docker Helper Image "
+                "blank to use defaults."
+            ),
+            width=menu.SETTINGS_WIDTH,
+        )
+        if answer is None:
             return
-        _report(name, added)
-    finally:
-        Remote.close_all([name])
-    render_checked(check_new_node(repo, name))
+        name_val = str(answer["name"])
+        deploy_val = str(answer[DEPLOY])
+        managed_vals = {var: str(answer[var]) for var in managed_vars}
+        ssh_val = str(answer["ssh_user"])
+        helper_val = str(answer["helper_image"])
+        import_val = bool(answer.get("import_stacks", True))
+
+        folder = nodes_dir / name_val
+        if folder.exists() and any(folder.iterdir()):
+            console.print(f"[red]✗ {escape(str(folder))} already exists[/]")
+            continue
+
+        host = None
+        if not in_ssh_config(name_val):
+            proceed = menu.confirm(
+                f"Add {name_val} anyway?",
+                default=False,
+                title=f"Warning: {name_val}",
+                header=(
+                    f"'{name_val}' was not found in ~/.ssh/config. Continuing adds a blank node."
+                ),
+                width=menu.SETTINGS_WIDTH,
+            )
+            if not proceed:
+                continue
+        elif import_val:
+            use_ssh_user(name_val, ssh_val or shared_cfg.ssh_user)
+            reason = ""
+            try:
+                host = read_host(name_val)
+                if not host.docker:
+                    reason = f"{name_val}: the ssh user is not in the docker group."
+                elif not host.compose:
+                    reason = f"{name_val}: no docker compose found on host."
+            except RemoteError as exc:
+                host = None
+                reason = f"{name_val}: not reachable ({exc})."
+            if reason:
+                proceed = menu.confirm(
+                    f"Add {name_val} anyway?",
+                    default=False,
+                    title=f"Warning: {name_val}",
+                    header=f"{reason} Continuing adds a blank node without importing.",
+                    width=menu.SETTINGS_WIDTH,
+                )
+                if not proceed:
+                    Remote.close_all([name_val])
+                    continue
+                host = None
+
+        use_ssh_user(name_val, ssh_val or shared_cfg.ssh_user)
+        try:
+            try:
+                added = add_node(
+                    repo,
+                    name_val,
+                    deploy_val,
+                    managed_vals[managed_vars[0]],
+                    host,
+                    others,
+                    _ask_secrets,
+                    ssh_val,
+                    managed_dirs=managed_vals,
+                )
+                if helper_val:
+                    write_node_config(
+                        nodes_dir,
+                        name_val,
+                        NodeConfig(ssh_user=ssh_val, helper_image=helper_val),
+                    )
+            except (RemoteError, ComposeError, click.ClickException) as exc:
+                console.print(f"[red]✗ {escape(str(exc))}[/]")
+                continue
+            _report(name_val, added)
+        finally:
+            Remote.close_all([name_val])
+        render_checked(check_new_node(repo, name_val))
+        return
 
 
 def _edit_single_node(repo: Settings, node: str) -> None:

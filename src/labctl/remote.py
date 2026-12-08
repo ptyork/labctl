@@ -14,6 +14,8 @@ not lose it. Nothing is stored: the master closes with the run (``close_all``).
 
 from __future__ import annotations
 
+import fnmatch
+import glob
 import logging
 import os
 import re
@@ -414,6 +416,58 @@ def login(host: str, connect_timeout: int = CONNECT_TIMEOUT, user: str = "") -> 
             ]
         )
         return proc.returncode == 0
+
+
+def in_ssh_config(host: str, config_path: Path | None = None) -> bool:
+    """Whether ``host`` is local or matched by a non-wildcard ``Host`` entry in ~/.ssh/config."""
+    if node_remote(host).local:
+        return True
+    root = config_path or (Path.home() / ".ssh" / "config")
+    return _ssh_config_matches(root, host, set())
+
+
+def _ssh_config_matches(path: Path, host: str, seen: set[Path]) -> bool:
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        return False
+    if resolved in seen or not resolved.is_file():
+        return False
+    seen.add(resolved)
+    try:
+        lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        keyword = parts[0].lower()
+        if keyword == "include":
+            for pattern in parts[1:]:
+                expanded = os.path.expanduser(pattern)
+                if not os.path.isabs(expanded):
+                    expanded = str(resolved.parent / expanded)
+                for match in sorted(glob.glob(expanded)):
+                    if _ssh_config_matches(Path(match), host, seen):
+                        return True
+        elif keyword == "host":
+            patterns = parts[1:]
+            # Ignore catch-all `Host *` blocks; require an actual host pattern match.
+            matched = False
+            negated = False
+            for pat in patterns:
+                if pat.startswith("!"):
+                    if fnmatch.fnmatchcase(host, pat[1:]):
+                        negated = True
+                elif pat != "*" and fnmatch.fnmatchcase(host, pat):
+                    matched = True
+            if matched and not negated:
+                return True
+    return False
 
 
 def _master_open(host: str, user: str = "") -> bool:
