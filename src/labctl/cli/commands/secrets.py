@@ -62,7 +62,13 @@ def secrets_set(key: str, value: str | None, node: str | None) -> None:
     if error:
         raise click.ClickException(error)
     if value is None:
-        value = menu.edit_text(f"Value for {key} ({_scope(node)})", validators=[_required])
+        value = menu.edit_text(
+            f"{key} ({_scope(node)})",
+            title=f"Set Secret: {key}",
+            header="Value stored in secrets.toml (0600, outside the lab git repo).",
+            validators=[_required],
+            width=menu.SETTINGS_WIDTH,
+        )
         if value is None:
             raise click.ClickException("Cancelled")
     path = secrets_file()
@@ -108,13 +114,15 @@ def edit_secrets_menu(*, back_label: str = "back") -> None:
         width = max((len(_scope(n)) for n, _, _ in entries), default=0)
         options = menu.rows([(f"{_scope(n).ljust(width)}  {k}", escape(v)) for n, k, v in entries])
         action, index = menu.choose_action(
-            f"Secrets in {path}",
+            "Secrets",
             options,
             actions={"a": "add", "d": "delete", "DELETE": "delete"},
+            header=f"Secret values for _SECRET_ placeholders ({path}).",
             footer=f"Enter edit • a add • d delete • Esc {back_label}",
             selected=selected,
             empty_label="(no secrets — press a to add)",
             index_actions=("delete",),
+            width=menu.SETTINGS_WIDTH,
         )
         if action is None:
             return
@@ -126,7 +134,14 @@ def edit_secrets_menu(*, back_label: str = "back") -> None:
         selected = index
         node, key, value = entries[index]
         if action == "delete":
-            if menu.confirm(f"Remove {key} ({_scope(node)})?", default=False):
+            if menu.confirm(
+                f"Remove {key} ({_scope(node)})?",
+                default=False,
+                title=f"Remove Secret: {key}",
+                header=f"Deletes this {_scope(node)} secret from {path}.",
+                width=menu.SETTINGS_WIDTH,
+                danger=True,
+            ):
                 table = secrets.table(node)
                 table.pop(key, None)
                 if node and not table:
@@ -135,9 +150,12 @@ def edit_secrets_menu(*, back_label: str = "back") -> None:
                 console.print(f"[green]✓[/] {key} removed ({_scope(node)})")
             continue
         new = menu.edit_text(
-            f"Value for {key} ({_scope(node)})",
+            f"{key} ({_scope(node)})",
             value,
+            title=f"Edit Secret: {key}",
+            header=f"Update the {_scope(node)} value stored in {path}.",
             validators=[_required],
+            width=menu.SETTINGS_WIDTH,
         )
         if new is None or new == value:
             continue
@@ -147,22 +165,32 @@ def edit_secrets_menu(*, back_label: str = "back") -> None:
 
 
 def _add(secrets: Secrets, path: Path) -> None:
-    key = menu.edit_text("Name of the new secret", validators=[_required, _check_name])
+    key = menu.edit_text(
+        "Secret name",
+        title="Add Secret",
+        header="Env variable name for the new secret (referenced as KEY=_SECRET_ in node.env).",
+        validators=[_required, _check_name],
+        width=menu.SETTINGS_WIDTH,
+    )
     if key is None:
         return
     scopes: list[str | None] = [None, *_node_names()]
     index = menu.choose(
-        f"Where is {escape(key)} set?",
+        f"Secret Scope: {key}",
         [_scope(scope) for scope in scopes],
         header="Global applies to every node; a node's value overrides it there.",
+        width=menu.SETTINGS_WIDTH,
     )
     if index is None:
         return
     node = scopes[index]
     value = menu.edit_text(
-        f"Value for {key} ({_scope(node)})",
+        f"{key} ({_scope(node)})",
         secrets.table(node).get(key, ""),
+        title=f"Secret Value: {key}",
+        header=f"Value stored for {_scope(node)} in {path} (0600, outside git).",
         validators=[_required],
+        width=menu.SETTINGS_WIDTH,
     )
     if value is None:
         return

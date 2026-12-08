@@ -125,14 +125,25 @@ def _apply_node_configs(settings: Settings) -> Settings:
     return settings
 
 
-def edit_setting(setting: Setting, current: str) -> str | None:
+def edit_setting(
+    setting: Setting, current: str, *, width: int | None = menu.SETTINGS_WIDTH
+) -> str | None:
+    title = f"Setting: {setting.name}"
     if setting.is_dir:
-        chosen = menu.choose_dir(f"{setting.name}: {escape(setting.description)}", current)
+        chosen = menu.choose_dir(title, current, header=setting.description, width=width)
         return None if chosen is None else str(chosen)
+    hint = (
+        f"{setting.description} (leave blank for default)."
+        if not setting.required and setting.default
+        else setting.description
+    )
     return menu.edit_text(
-        f"{setting.name} ({escape(setting.description)})",
+        setting.name,
         current,
+        title=title,
+        header=hint,
         validators=[lambda v: check_value(setting, v)],
+        width=width,
     )
 
 

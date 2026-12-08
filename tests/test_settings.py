@@ -91,7 +91,7 @@ def test_without_a_lab_config_a_terminal_chooses_one(
     tmp_path: Path, config: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     chosen: list[Path | None] = []
-    monkeypatch.setattr(menu, "choose_dir", lambda title, initial: chosen.pop(0))
+    monkeypatch.setattr(menu, "choose_dir", lambda title, initial, **kwargs: chosen.pop(0))
 
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     with pytest.raises(click.ClickException, match=f"Set {LAB_CONFIG_ENV}"):

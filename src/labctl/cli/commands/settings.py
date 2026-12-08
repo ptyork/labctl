@@ -274,10 +274,12 @@ def settings_edit() -> None:
 
         options = menu.rows([(label, shown) for _, label, shown in entries])
         action, index = menu.choose_action(
-            f"Settings ({path})",
+            "Settings",
             options,
+            header=f"Workstation ({path}) and lab repo configuration.",
             footer="Enter edit • Esc quit",
             selected=selected,
+            width=menu.SETTINGS_WIDTH,
         )
         if action is None or index is None:
             return
@@ -317,19 +319,29 @@ def _edit_managed_dirs(nodes_dir: Path) -> None:
         ]
         path = node_config_file(nodes_dir, "_shared")
         action, index = menu.choose_action(
-            f"Managed data dirs ({path})",
+            "Managed Data Directories",
             options,
             actions={"a": "add", "d": "delete", "DELETE": "delete"},
+            header=(
+                f"Env variable names whose bind mounts labctl migrates and archives ({path.name})."
+            ),
             footer="Enter rename • a add • d delete • Esc back",
             selected=selected,
             index_actions=("delete",),
+            width=menu.SETTINGS_WIDTH,
         )
         if action is None:
             return
         if action == "add":
             added = menu.edit_text(
-                "New managed dir env variable",
+                "Variable name",
+                title="Add Managed Directory",
+                header=(
+                    "Env variable name for managed service data (e.g. DB_DIR). "
+                    "Saved to nodes/_shared/node.toml."
+                ),
                 validators=[_dir_validator(current)],
+                width=menu.SETTINGS_WIDTH,
             )
             if added is None:
                 continue
@@ -353,9 +365,12 @@ def _edit_managed_dirs(nodes_dir: Path) -> None:
         old = current[index]
         others = [v for i, v in enumerate(current) if i != index]
         renamed = menu.edit_text(
-            f"Rename {old}",
+            "Variable name",
             old,
+            title=f"Rename Managed Directory: {old}",
+            header="Rename this managed data directory variable in nodes/_shared/node.toml.",
             validators=[_dir_validator(others)],
+            width=menu.SETTINGS_WIDTH,
         )
         if renamed is None or renamed.strip() == old:
             continue
@@ -367,9 +382,15 @@ def _edit_managed_dirs(nodes_dir: Path) -> None:
 
 def _edit_shared_ssh_user(nodes_dir: Path, shared: NodeConfig) -> None:
     new = menu.edit_text(
-        "Default ssh_user for all nodes (blank to clear)",
+        "ssh_user",
         shared.ssh_user,
+        title="Setting: ssh_user (lab default)",
+        header=(
+            "Default SSH login user for all nodes (blank uses ~/.ssh/config). "
+            "Saved to nodes/_shared/node.toml."
+        ),
         validators=[lambda v: (ssh_user_problem(v.strip()) or None) if v.strip() else None],
+        width=menu.SETTINGS_WIDTH,
     )
     if new is None:
         return
@@ -390,20 +411,30 @@ def _edit_nodes_menu(repo: Settings) -> None:
         nodes = _safe_node_names(repo)
         rows = [(node, _node_summary(repo.nodes_dir, node)) for node in nodes]
         action, index = menu.choose_action(
-            f"Nodes in {repo.nodes_dir}",
+            "Nodes",
             menu.rows(rows),
             actions={"a": "add", "r": "remove", "DELETE": "remove"},
+            header=(
+                "Homelab nodes in the lab config. Select a node to edit its node.toml overrides."
+            ),
             footer="Enter settings • a add node • r remove node • Esc back",
             selected=selected,
             empty_label="(no nodes — press a to add)",
             index_actions=("remove",),
+            width=menu.SETTINGS_WIDTH,
         )
         if action is None:
             return
         if action == "add":
             name = menu.edit_text(
-                "Node name (ssh host)",
+                "Node name",
+                title="Add Node",
+                header=(
+                    "SSH host name of the node to add to the lab config "
+                    "(imports its running compose stacks)."
+                ),
                 validators=[_node_validator(nodes)],
+                width=menu.SETTINGS_WIDTH,
             )
             if name is None:
                 continue
@@ -447,12 +478,17 @@ def _edit_single_node(repo: Settings, node: str) -> None:
         )
         entries = [("ssh_user", ssh_display), ("helper_image", helper_display)]
         action, index = menu.choose_action(
-            f"Node settings: {node} ({node_config_file(repo.nodes_dir, node)})",
+            f"Node Settings: {node}",
             menu.rows(entries),
             actions={"d": "delete", "DELETE": "delete"},
+            header=(
+                f"Per-node overrides in nodes/{node}/node.toml "
+                "(overrides nodes/_shared/node.toml defaults)."
+            ),
             footer="Enter edit • d clear override • Esc back",
             selected=selected,
             index_actions=("delete",),
+            width=menu.SETTINGS_WIDTH,
         )
         if action is None or index is None:
             return
@@ -468,20 +504,32 @@ def _edit_single_node(repo: Settings, node: str) -> None:
             continue
         if key == "ssh_user":
             new = menu.edit_text(
-                f"ssh_user for {node} (blank to inherit)",
+                "ssh_user",
                 own.ssh_user,
+                title=f"Node Setting: ssh_user ({node})",
+                header=(
+                    f"SSH login user for {node} "
+                    "(leave blank to inherit _shared/node.toml or ~/.ssh/config)."
+                ),
                 validators=[lambda v: (ssh_user_problem(v.strip()) or None) if v.strip() else None],
+                width=menu.SETTINGS_WIDTH,
             )
             if new is not None and new.strip() != own.ssh_user:
                 write_node_config(repo.nodes_dir, node, replace(own, ssh_user=new.strip()))
                 console.print(f"[green]✓[/] {escape(node)}: ssh_user updated")
         else:
             new = menu.edit_text(
-                f"helper_image for {node} (blank to inherit)",
+                "helper_image",
                 own.helper_image,
+                title=f"Node Setting: helper_image ({node})",
+                header=(
+                    f"Helper container image for {node} "
+                    "(leave blank to inherit _shared/node.toml or workstation default)."
+                ),
                 validators=[
                     lambda v: (helper_image_problem(v.strip()) or None) if v.strip() else None
                 ],
+                width=menu.SETTINGS_WIDTH,
             )
             if new is not None and new.strip() != own.helper_image:
                 write_node_config(repo.nodes_dir, node, replace(own, helper_image=new.strip()))
@@ -496,8 +544,12 @@ def _remove_node_interactive(repo: Settings, node: str) -> None:
         console.print(f"[red]✗ {escape(str(exc))}[/]")
         return
     if not menu.confirm(
-        f"Remove node '{node}' from lab config (delete {removable.path})?",
+        f"Remove node '{node}'?",
         default=False,
+        title=f"Remove Node: {node}",
+        header=f"Deletes {removable.path} from the lab config; the next apply retires it.",
+        width=menu.SETTINGS_WIDTH,
+        danger=True,
     ):
         return
     if removable.folder:

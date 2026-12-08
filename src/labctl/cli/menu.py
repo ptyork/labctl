@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from get_rich import Chooser, Confirm, FileChooser, Input
 from rich.markup import escape
@@ -16,11 +17,51 @@ from labctl.console import console
 
 Validator = Callable[[str], str | None]
 
-# The controls' key hints, in the terminal's own white rather than get_rich's grey.
-_STYLES = {"footer_style": "white", "border_style": "white"}
-# High-contrast secondary text (well above grey60; never dim on dark backgrounds).
+# Standard constrained box width for settings/secrets screens and prompts.
+SETTINGS_WIDTH = 80
+# High-contrast text styles (well above grey60; never dim on dark backgrounds).
 SECONDARY = "grey70"
 VALUE = "bright_white"
+
+_CHOOSER_STYLES: dict[str, Any] = {
+    "show_border": True,
+    "border_style": "bright_cyan",
+    "header_style": SECONDARY,
+    "footer_style": VALUE,
+    "error_style": "bold bright_white on dark_red",
+}
+_INPUT_STYLES: dict[str, Any] = {
+    "show_border": True,
+    "border_style": "bright_cyan",
+    "header_style": SECONDARY,
+    "prompt_style": "bold bright_cyan",
+    "prompt_char_style": VALUE,
+    "input_style": VALUE,
+    "caret_style": "blink bright_white on deep_sky_blue4",
+    "caret_mode": "block",
+    "error_style": "bold bright_white on dark_red",
+    "footer_style": VALUE,
+}
+_CONFIRM_STYLES: dict[str, Any] = {
+    "show_border": True,
+    "border_style": "bright_cyan",
+    "header_style": SECONDARY,
+    "prompt_style": "bold bright_white",
+    "footer_style": VALUE,
+}
+_DANGER_CONFIRM_STYLES: dict[str, Any] = {
+    "show_border": True,
+    "border_style": "bold bright_red",
+    "header_style": VALUE,
+    "prompt_style": "bold bright_yellow",
+    "footer_style": "bright_yellow",
+}
+
+
+def _box_width(width: int | None) -> int | None:
+    if width is None:
+        return None
+    return min(width, max(console.width, 40))
 
 
 def rows(pairs: Sequence[tuple[str, str]]) -> list[str]:
@@ -29,7 +70,14 @@ def rows(pairs: Sequence[tuple[str, str]]) -> list[str]:
     return [f"[bold]{escape(name.ljust(width))}[/]  {value}" for name, value in pairs]
 
 
-def choose(title: str, options: Sequence[str], selected: int = 0, header: str = "") -> int | None:
+def choose(
+    title: str,
+    options: Sequence[str],
+    selected: int = 0,
+    header: str = "",
+    *,
+    width: int | None = None,
+) -> int | None:
     """Index of the chosen option (options are Rich markup)."""
     control = Chooser(
         choices=list(options),
@@ -37,7 +85,8 @@ def choose(title: str, options: Sequence[str], selected: int = 0, header: str = 
         console=console,
         title_text=title,
         header_text=header or None,
-        styles=_STYLES,
+        width=_box_width(width),
+        styles=_CHOOSER_STYLES,
     )
     _, index = control.run()
     return None if index is None else int(index)
@@ -53,6 +102,7 @@ def choose_action(
     header: str = "",
     empty_label: str = "(none)",
     index_actions: Collection[str] = (),
+    width: int | None = None,
 ) -> tuple[str | None, int | None]:
     """Chooser with custom action hotkeys.
 
@@ -86,7 +136,8 @@ def choose_action(
         title_text=title,
         header_text=header or None,
         footer_text=footer or None,
-        styles=_STYLES,
+        width=_box_width(width),
+        styles=_CHOOSER_STYLES,
         on_key=on_key,
     )
     _, index = control.run()
@@ -97,15 +148,25 @@ def choose_action(
     return "select", int(index)
 
 
-def confirm(prompt: str, *, default: bool = False, header: str = "") -> bool | None:
+def confirm(
+    prompt: str,
+    *,
+    default: bool = False,
+    title: str = "",
+    header: str = "",
+    width: int | None = None,
+    danger: bool = False,
+) -> bool | None:
     """Yes or No; None when cancelled."""
     control = Confirm(
         prompt=prompt,
         choices=["Yes", "No"],
         default_index=0 if default else 1,
         console=console,
+        title_text=title or None,
         header_text=header or None,
-        styles=_STYLES,
+        width=_box_width(width),
+        styles=_DANGER_CONFIRM_STYLES if danger else _CONFIRM_STYLES,
     )
     _, index = control.run()
     return None if index is None else index == 0
@@ -115,8 +176,10 @@ def edit_text(
     prompt: str,
     value: str = "",
     *,
+    title: str = "",
     header: str = "",
     validators: Sequence[Validator] = (),
+    width: int | None = SETTINGS_WIDTH,
 ) -> str | None:
     """The answer to ``prompt``, starting from ``value``."""
     control = Input(
@@ -124,25 +187,36 @@ def edit_text(
         default_value=value,
         validators=list(validators),
         console=console,
+        title_text=title or None,
         header_text=header or None,
-        styles=_STYLES,
+        width=_box_width(width),
+        styles=_INPUT_STYLES,
     )
     answer = control.run()
     return None if answer is None else str(answer)
 
 
-def choose_dir(title: str, initial: str) -> Path | None:
+def choose_dir(
+    title: str,
+    initial: str,
+    *,
+    header: str = "",
+    width: int | None = SETTINGS_WIDTH,
+) -> Path | None:
     start = Path(initial).expanduser() if initial else Path.home()
     while not start.is_dir() and start != start.parent:
         start = start.parent
+    instructions = "Enter opens a directory; choose SELECT to use it."
+    full_header = f"{header}\n{instructions}" if header else instructions
     control = FileChooser(
         initial_path=start,
         choose_dirs=True,
         exclude_hidden=True,
         console=console,
         title_text=title,
-        header_text="Enter opens a directory; choose SELECT to use it.",
-        styles=_STYLES,
+        header_text=full_header,
+        width=_box_width(width),
+        styles=_CHOOSER_STYLES,
     )
     chosen = control.run()
     return None if chosen is None else Path(chosen)
