@@ -65,27 +65,27 @@ def test_ports_shows_the_lab_config_s_ports_and_the_host_s_on_request(
         PortUse("cirdan", Port("tcp", 22), "sshd", PROCESS, LISTENING),
     ]
     named = surveyed(monkeypatch, Survey(["cirdan"], uses, warnings=["cirdan: no ss there"]))
-    result = run("ports", "cirdan", "--sort", "port")
+    result = run("node", "ports", "cirdan", "--sort", "port")
     assert result.exit_code == 0 and named == [("cirdan",)]
     output = result.output
     assert "! cirdan: no ss there" in output and "Ports on cirdan" in output
     assert "sshd" not in output and "clashes with process nginx" in output
     assert output.index("80/tcp") < output.index("32400/tcp")
-    assert "sshd" in run("ports", "cirdan", "--include-host").output
+    assert "sshd" in run("node", "ports", "cirdan", "--include-host").output
 
 
 def test_ports_exits_1_when_a_node_could_not_be_read(
     lab: ConfigRepo, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     surveyed(monkeypatch, Survey(["cirdan"], unread=["cirdan: connection refused"]))
-    result = run("ports")
+    result = run("node", "ports")
     assert result.exit_code == 1 and "✗ cirdan: connection refused" in result.output
 
     def unknown(*args: object) -> Survey:
         raise ValueError("Unknown node: ghost")
 
     monkeypatch.setattr(ports_module, "survey_ports", unknown)
-    assert "Error: Unknown node: ghost" in run("ports", "ghost").output
+    assert "Error: Unknown node: ghost" in run("node", "ports", "ghost").output
 
 
 def test_status_shows_each_node_and_how_far_behind_it_is(

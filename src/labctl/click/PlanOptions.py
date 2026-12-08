@@ -73,7 +73,7 @@ class PlanOptions:
             "--defer-blocked",
             is_flag=True,
             help="Don't start the services whose ports are held by something else, without "
-            "asking; start them later with 'labctl node up'.",
+            "asking; start them later with 'labctl stack up'.",
         )
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:

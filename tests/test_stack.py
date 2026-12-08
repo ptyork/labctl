@@ -78,7 +78,7 @@ def ran(
 
 
 def invoke(*args: str) -> Result:
-    return CliRunner().invoke(cli.main, ["node", *args])
+    return CliRunner().invoke(cli.main, ["stack", *args])
 
 
 def commands(calls: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -267,7 +267,7 @@ def test_a_node_may_be_named_like_a_command(
 
 def test_command_help(ran: list[tuple[str, str]]) -> None:
     output = invoke("pull", "--help").output
-    assert "Usage: main node pull [OPTIONS] NODE[/STACK]...|all" in output
+    assert "Usage: main stack pull [OPTIONS] NODE[/STACK]...|all" in output
     assert "Pull the stacks' images" in output
     assert "-s, --service SERVICE" in output
 

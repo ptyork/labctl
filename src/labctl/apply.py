@@ -584,7 +584,7 @@ class Executor:
         if services:
             self.say(
                 f"[yellow]![/] {work.node}: {', '.join(services)} created, not started (a port is "
-                f"held outside Docker); once it is free: labctl node up {work.node} "
+                f"held outside Docker); once it is free: labctl stack up {work.node} "
                 + " ".join(f"-s {service}" for service in services)
             )
         for stack in work.desired.state.stacks:
@@ -592,7 +592,7 @@ class Executor:
                 target = f"{work.node}/{stack}"
                 self.say(
                     f"{target} was not running, so we didn't automatically start it. Use labctl "
-                    f"node up {target} to start it."
+                    f"stack up {target} to start it."
                 )
 
     ##########################################################################

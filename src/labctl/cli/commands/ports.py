@@ -1,4 +1,4 @@
-"""labctl ports [NODE...|all]: the host ports in use on the nodes, and those the lab wants."""
+"""labctl node ports [NODE...|all]: the host ports in use on the nodes, and those the lab wants."""
 
 from __future__ import annotations
 

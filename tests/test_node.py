@@ -152,7 +152,7 @@ def test_the_lock_names_its_owner(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_a_held_lock_refuses_and_says_how_to_clear_it(monkeypatch: pytest.MonkeyPatch) -> None:
     answers(monkeypatch, 1)
-    with pytest.raises(NodeError, match="labctl unlock cirdan"):
+    with pytest.raises(NodeError, match="labctl node unlock cirdan"):
         lock(Remote("cirdan"), "me")
 
 

@@ -462,7 +462,7 @@ def choice_label(conflict: Conflict, choice: str, short: bool = False, done: boo
     if choice == DEFER:
         names = ", ".join(dict.fromkeys(s for defer in conflict.defer for s in defer.services))
         if done:
-            return f"{names} created, not started (labctl node up starts it once the port is free)"
+            return f"{names} created, not started (labctl stack up starts it once the port is free)"
         return f"don't start {names}" if short else f"Don't start {names} (created, not started)"
     if conflict.take_down:
         back = (

@@ -210,7 +210,7 @@ def lab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_repo: MakeRepo) ->
 
 
 def add(*args: str, ok: bool = True) -> Result:
-    result = CliRunner().invoke(cli.main, ["add", *args])
+    result = CliRunner().invoke(cli.main, ["node", "add", *args])
     assert (result.exit_code == 0) == ok, result.output + repr(result.exception)
     return result
 
@@ -380,20 +380,20 @@ def test_what_the_lab_config_root_has_is_left_to_it(lab: Path, imported: Importe
 
 
 def test_remove_deletes_only_the_folder(lab: Path) -> None:
-    result = CliRunner().invoke(cli.main, ["remove", "cirdan"])
+    result = CliRunner().invoke(cli.main, ["node", "remove", "cirdan"])
     assert result.exit_code == 0 and "removed nodes/cirdan" in result.output
     assert not (lab / "nodes/cirdan").exists()
     assert (
         git(lab, "status", "--porcelain")
         == " D nodes/cirdan/docker-compose.yml\n D nodes/cirdan/node.env".strip()
     )
-    result = CliRunner().invoke(cli.main, ["remove", "cirdan"])
+    result = CliRunner().invoke(cli.main, ["node", "remove", "cirdan"])
     assert result.exit_code == 1 and "has no node 'cirdan'" in result.output
 
 
 def test_remove_refuses_changes_no_apply_committed(lab: Path) -> None:
     (lab / "nodes/frodo/node.env").write_text("DEPLOY_DIR=/elsewhere\n")
-    result = CliRunner().invoke(cli.main, ["remove", "frodo"])
+    result = CliRunner().invoke(cli.main, ["node", "remove", "frodo"])
     assert result.exit_code == 1 and "labctl discard" in result.output
     assert (lab / "nodes/frodo").exists()
 
@@ -443,16 +443,16 @@ def test_forget_a_node_that_is_gone(lab: Path, monkeypatch: pytest.MonkeyPatch) 
     repo.tag_applied("ghost", "20261103-212537", repo.head(), info)  # applied; folder never here
     assert repo.retiring(["frodo", "bilbo", "cirdan"]) == ["ghost"]
     run = CliRunner().invoke
-    assert "has no node 'ghost'" in run(cli.main, ["remove", "ghost"]).output
-    assert "Confirm in a terminal" in run(cli.main, ["remove", "ghost", "--forget"]).output
-    result = run(cli.main, ["remove", "ghost", "--forget", "--yes"])
+    assert "has no node 'ghost'" in run(cli.main, ["node", "remove", "ghost"]).output
+    assert "Confirm in a terminal" in run(cli.main, ["node", "remove", "ghost", "--forget"]).output
+    result = run(cli.main, ["node", "remove", "ghost", "--forget", "--yes"])
     assert result.exit_code == 0 and "forgot ghost: tagged applied/ghost/" in result.output
     assert repo.retiring(["frodo", "bilbo", "cirdan"]) == []
     last = repo.last_applied("ghost")
     assert last is not None and last.info is not None and last.info.retired
     # A node in the lab config: forgotten, and its folder removed.
     repo.tag_applied("cirdan", "20261101-090000", repo.head(), info)
-    result = run(cli.main, ["remove", "cirdan", "--forget", "--yes"])
+    result = run(cli.main, ["node", "remove", "cirdan", "--forget", "--yes"])
     assert result.exit_code == 0 and not (lab / "nodes/cirdan").exists()
     assert repo.retiring(["frodo", "bilbo"]) == []
 

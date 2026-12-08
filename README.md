@@ -29,20 +29,17 @@ labctl is pre-alpha: commands and file layouts may still change without notice.
 | Command | What it does |
 | --- | --- |
 | `init [DIRECTORY]` | Set up a lab config: the folders, a git repository, the first commit. |
-| `add NODE` | Add a node, taking in the stacks it already runs. |
-| `remove NODE` | Take a node out; the next apply retires it. |
 | `validate` | Check the lab config without touching a node. |
 | `plan [NODE...]` | Show what apply would change. Never changes a node. |
 | `apply [NODE...]` | Make the nodes match the lab config, then commit, tag and push. |
+| `status` | labctl's environment and each node's key settings. |
 | `discard` | Undo the changes no apply has committed (kept in a git stash). |
 | `history list\|show\|diff\|restore` | The applies, and going back to one. |
-| `node status\|up\|down\|restart\|update\|logs\|prune` | Compose commands on the deployed stacks. |
-| `run [[FOLDER] NAME [ARGS]...]` | Run one of the lab's own scripts (labctl.toml's `[scripts]` folders) from anywhere; `run` lists them, `run NAME --help` shows one's header comment. |
-| `ports [NODE...]` | The host ports in use, those the lab config wants, and clashes. |
+| `node add\|remove\|ports\|unlock` | Add or remove a node, inspect host ports, or clear a stale apply lock. |
+| `stack status\|up\|down\|restart\|pull\|update\|logs\|prune` | Compose commands on the deployed stacks. |
 | `archive list\|prune` | See and prune what apply archived on the nodes. |
-| `unlock NODE` | Remove the lock an interrupted apply left behind. |
-| `status` | labctl's environment and each node's key settings. |
-| `settings`, `secrets` | View and edit `labctl.toml` and `secrets.toml`. |
+| `settings`, `secrets` | View and edit `labctl.toml` and `secrets.toml` (`list`/`get`/`set`/`unset`/`edit`). |
+| `run [[FOLDER] NAME [ARGS]...]` | Run one of the lab's own scripts (labctl.toml's `[scripts]` folders) from anywhere; `run` lists them, `run NAME --help` shows one's header comment. |
 
 Every command explains itself: `labctl COMMAND --help`.
 
@@ -50,7 +47,7 @@ Every command explains itself: `labctl COMMAND --help`.
 
 ```bash
 labctl init ~/lab/config     # a new lab config, made labctl's lab_config
-labctl add node-a            # node-a is an ssh host; its running stacks are imported
+labctl node add node-a       # node-a is an ssh host; its running stacks are imported
 labctl plan node-a           # what the first apply would do
 labctl apply node-a
 ```

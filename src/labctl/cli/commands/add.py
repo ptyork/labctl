@@ -1,4 +1,4 @@
-"""labctl add NODE: add a node to the lab config, taking in the stacks it already runs."""
+"""labctl node add NODE: add a node to the lab config, taking in the stacks it already runs."""
 
 from __future__ import annotations
 

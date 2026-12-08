@@ -58,26 +58,26 @@ def locks(monkeypatch: pytest.MonkeyPatch) -> dict[str, HeldLock]:
 
 
 def test_unlock_shows_the_lock_and_needs_an_answer(root: Path, locks: dict[str, HeldLock]) -> None:
-    code, output = run("unlock", "all")
+    code, output = run("node", "unlock", "all")
     assert code == 1 and "Confirm in a terminal, or pass --yes" in output
     assert "cirdan: locked by paul@aragorn" in output and "cirdan: stacks down" in output
     assert "frodo: not locked" in output and "cirdan" in locks
 
 
 def test_unlock_yes_removes_only_held_locks(root: Path, locks: dict[str, HeldLock]) -> None:
-    code, output = run("unlock", "cirdan", "frodo", "--yes")
+    code, output = run("node", "unlock", "cirdan", "frodo", "--yes")
     assert code == 0 and "cirdan: unlocked" in output and locks == {}
 
 
 def test_unlock_nothing_locked_asks_nothing(root: Path, locks: dict[str, HeldLock]) -> None:
-    code, output = run("unlock", "frodo")
+    code, output = run("node", "unlock", "frodo")
     assert code == 0 and output == "frodo: not locked\n"
 
 
 def test_unlock_needs_its_nodes_named(root: Path, locks: dict[str, HeldLock]) -> None:
-    code, output = run("unlock")
+    code, output = run("node", "unlock")
     assert code == 2 and "Missing argument" in output
-    code, output = run("unlock", "frodo/media")
+    code, output = run("node", "unlock", "frodo/media")
     assert code == 1 and "give NODE, not NODE/STACK" in output
 
 

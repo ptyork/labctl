@@ -1,4 +1,4 @@
-"""labctl unlock NODE...|all: remove the apply lock an interrupted run left on a node."""
+"""labctl node unlock NODE...|all: remove the apply lock an interrupted run left on a node."""
 
 from __future__ import annotations
 

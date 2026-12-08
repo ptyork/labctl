@@ -487,7 +487,7 @@ def lock(remote: Remote, owner: str) -> None:
     if execute(["sh", "-c", script, "sh", owner], "/", remote).code:
         raise NodeError(
             f"{remote.host}: ~/{LOCK} exists: another apply is running, or one was interrupted "
-            f"(see `labctl plan {remote.host}`; once nothing runs there, `labctl unlock "
+            f"(see `labctl plan {remote.host}`; once nothing runs there, `labctl node unlock "
             f"{remote.host}`)"
         )
 

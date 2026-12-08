@@ -1,4 +1,4 @@
-"""labctl remove NODE: take a node out of the lab config (delete nodes/NODE)."""
+"""labctl node remove NODE: take a node out of the lab config (delete nodes/NODE)."""
 
 from __future__ import annotations
 
@@ -28,8 +28,8 @@ def remove_cmd(name: str, forget: bool, yes: bool, **kwargs: Any) -> None:
 
     Nothing is committed and nothing changes on the node yet. The next apply of NAME retires it:
     everything labctl put there is removed (data archived, never deleted) and the deletion is
-    committed. Until then, `labctl discard` undoes it; after, `labctl add NAME` brings nodes/NAME
-    back from the lab config's history.
+    committed. Until then, `labctl discard` undoes it; after, `labctl node add NAME` brings
+    nodes/NAME back from the lab config's history.
 
     --forget is for a node that cannot be retired because it is gone (dead, reinstalled, never
     reachable): labctl records it as retired without contacting it, and stops looking for it.

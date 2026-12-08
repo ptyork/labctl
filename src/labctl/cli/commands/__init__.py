@@ -1,4 +1,3 @@
-from .add import add_cmd as add_cmd
 from .archive import archive_cmd as archive_cmd
 from .discard import discard_cmd as discard_cmd
 from .history import history_cmd as history_cmd
@@ -6,11 +5,9 @@ from .init import init_cmd as init_cmd
 from .node import node_cmd as node_cmd
 from .plan import apply_cmd as apply_cmd
 from .plan import plan_cmd as plan_cmd
-from .ports import ports_cmd as ports_cmd
-from .remove import remove_cmd as remove_cmd
 from .run import run_cmd as run_cmd
 from .secrets import secrets_cmd as secrets_cmd
 from .settings import settings_cmd as settings_cmd
+from .stack import stack_cmd as stack_cmd
 from .status import status_cmd as status_cmd
-from .unlock import unlock_cmd as unlock_cmd
 from .validate import validate_cmd as validate_cmd

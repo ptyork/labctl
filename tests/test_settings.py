@@ -321,25 +321,49 @@ def test_secrets_and_settings_cli_symmetry_and_aliases(tmp_path: Path, config: P
     assert runner.invoke(secrets_cmd, ["unset", "API_KEY"]).exit_code == 0
 
 
-def test_node_down_all_requires_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stack_down_all_requires_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
     from click.testing import CliRunner
 
-    from labctl.cli.commands import node as node_mod
+    from labctl.cli.commands import stack as stack_mod
 
     called: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
     monkeypatch.setattr(
-        node_mod,
+        stack_mod,
         "_compose",
         lambda targets, services, *args, **kwargs: called.append((targets, services)),
     )
     runner = CliRunner()
 
-    # Non-TTY `node down all` refuses without --yes.
-    res = runner.invoke(node_mod.node_cmd, ["down", "all"])
+    # Non-TTY `stack down all` refuses without --yes.
+    res = runner.invoke(stack_mod.stack_cmd, ["down", "all"])
     assert res.exit_code == 1 and "pass --yes" in res.output and called == []
 
     # `--yes` proceeds; single node or `-s` proceeds without asking.
-    assert runner.invoke(node_mod.node_cmd, ["down", "all", "--yes"]).exit_code == 0
-    assert runner.invoke(node_mod.node_cmd, ["down", "bill"]).exit_code == 0
-    assert runner.invoke(node_mod.node_cmd, ["down", "all", "-s", "plex"]).exit_code == 0
+    assert runner.invoke(stack_mod.stack_cmd, ["down", "all", "--yes"]).exit_code == 0
+    assert runner.invoke(stack_mod.stack_cmd, ["down", "bill"]).exit_code == 0
+    assert runner.invoke(stack_mod.stack_cmd, ["down", "all", "-s", "plex"]).exit_code == 0
     assert called == [(("all",), ()), (("bill",), ()), (("all",), ("plex",))]
+
+
+def test_root_help_groups_commands_into_sections() -> None:
+    from click.testing import CliRunner
+
+    from labctl.cli import cli
+
+    runner = CliRunner()
+    res = runner.invoke(cli.main, ["--help"])
+    assert res.exit_code == 0
+    for heading in ("Workflow:", "Nodes & Stacks:", "Config & Scripts:"):
+        assert heading in res.output
+    assert res.output.index("Workflow:") < res.output.index("Nodes & Stacks:")
+    assert res.output.index("Nodes & Stacks:") < res.output.index("Config & Scripts:")
+
+    node_help = runner.invoke(cli.main, ["node", "--help"])
+    assert node_help.exit_code == 0
+    for sub in ("add", "remove", "ports", "unlock"):
+        assert sub in node_help.output
+
+    stack_help = runner.invoke(cli.main, ["stack", "--help"])
+    assert stack_help.exit_code == 0
+    for sub in ("up", "down", "restart", "pull", "update", "logs", "status", "prune"):
+        assert sub in stack_help.output

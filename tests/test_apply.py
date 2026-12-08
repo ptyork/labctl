@@ -416,7 +416,7 @@ def test_a_stack_left_down_is_named_at_the_end(tmp_path: Path) -> None:
     executor.run({"cirdan": FakeNode()}, [work(tmp_path, runtime=NodeRuntime())], Plan())  # type: ignore[dict-item]
     assert said[-1] == (
         "cirdan/homelab-cirdan was not running, so we didn't automatically start it. Use labctl "
-        "node up cirdan/homelab-cirdan to start it."
+        "stack up cirdan/homelab-cirdan to start it."
     )
 
 
