@@ -774,3 +774,23 @@ def test_rename_onto_a_symlink_to_an_empty_folder_blocks(fake_probe: FakeProbe) 
     fake_probe["cirdan"][f"{ROOT_B}/plex"] = PathInfo("empty", link="/ssd/p", real_path="/ssd/p")
     (finding,), _ = check_paths([], DESIRED, RECORDED, moves=[rename])
     assert finding.level is Level.BLOCK and "remove it first" in finding.message
+
+
+@pytest.mark.parametrize("replace_stale", [False, True])
+def test_data_behind_a_symlinked_target_always_blocks(
+    fake_probe: FakeProbe, replace_stale: bool
+) -> None:
+    """--replace-stale would archive only the link and put the data on the managed root."""
+    linked = PathInfo("dir", 10, link="/ssd/plex", real_path="/ssd/plex")
+    fake_probe["frodo"][f"{ROOT_A}/plexms"] = PathInfo("dir", 10)
+    fake_probe["cirdan"].update({**OUTSIDE_OK, f"{ROOT_B}/plexms": linked})
+    restore = Restore("plex", "cirdan", "frodo", "s", ROOT_A, (("plexms-s", "plexms"),))
+    rename = Move("cirdan", DATA, "old", "plexms", f"{ROOT_B}/old", f"{ROOT_B}/plexms", ("plex",))
+    fake_probe["cirdan"][f"{ROOT_B}/old"] = PathInfo("dir", 10)
+    for operations, moves in (([PLEX_MOVE], []), ([restore], []), ([], [rename])):
+        (finding,), _ = check_paths(
+            operations, DESIRED, RECORDED, replace_stale=replace_stale, moves=moves
+        )
+        assert finding.level is Level.BLOCK and not finding.flag
+        assert "through a symlink to /ssd/plex" in finding.message
+        assert "will be archived" not in finding.message

@@ -628,6 +628,7 @@ def _move_findings(
                         label,
                         f"{key_label(move.new)} already has data ({describe(dst)}); it will be "
                         f"archived to {archive_path(dirs, move.new)}-<timestamp> before the copy",
+                        there=dst,
                     )
                 )
             continue
@@ -691,6 +692,7 @@ def _move_findings(
                     label,
                     f"{target} already exists ({describe(dst)}); it will be archived to "
                     f"{archived}-<timestamp> before the move",
+                    there=dst,
                 )
             )
         elif dst.has_data and not under(source, target):
@@ -1146,6 +1148,7 @@ def _findings_for(
                             f"{path} already exists on the target ({describe(p)}); it will be "
                             f"archived to {_archive_prefix(desired[target], path)}-<timestamp> "
                             "before the copy",
+                            there=p,
                         )
                     )
         case Restore(service, node, entries=entries):
@@ -1161,6 +1164,7 @@ def _findings_for(
                             f"{key_label(key)} already has data ({describe(p)}); it will be "
                             f"archived to {archive_path(dirs, key)}-<timestamp> before the "
                             f"restore (or --fresh {service} uses it as it is)",
+                            there=p,
                         )
                     )
         case Remove():
@@ -1168,9 +1172,19 @@ def _findings_for(
     return found
 
 
-def _stale(replace_stale: bool, node: str, label: str, message: str) -> Finding:
+def _stale(
+    replace_stale: bool, node: str, label: str, message: str, there: PathInfo | None = None
+) -> Finding:
     """Data already where a copy, move or restore puts its own: archived first, which
-    --replace-stale has to allow."""
+    --replace-stale has to allow. Behind a symlink (``there``) it always blocks: only the link
+    would be archived, and the new data would land on the managed root, not where it goes."""
+    if there is not None and there.is_symlink:
+        what, _, _ = message.partition("; it will be archived")
+        message = (
+            f"{what}, through a symlink to {there.real_path or there.link}; empty that folder "
+            "or remove the link first (--replace-stale does not replace data behind a symlink)"
+        )
+        return Finding(Level.BLOCK, node, label, message)
     return Finding(
         Level.INFO if replace_stale else Level.BLOCK,
         node,
