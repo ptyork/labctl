@@ -64,6 +64,10 @@ def _box_width(width: int | None) -> int | None:
     return min(width, max(console.width, 40))
 
 
+def _header(text: str) -> str | None:
+    return f"{text}\n" if text else None
+
+
 def rows(pairs: Sequence[tuple[str, str]]) -> list[str]:
     """Two aligned columns as chooser options: the name in bold, then its value."""
     width = max((len(name) for name, _ in pairs), default=0)
@@ -84,7 +88,7 @@ def choose(
         selected_index=selected,
         console=console,
         title_text=title,
-        header_text=header or None,
+        header_text=_header(header),
         width=_box_width(width),
         styles=_CHOOSER_STYLES,
     )
@@ -134,7 +138,7 @@ def choose_action(
         selected_index=clamped,
         console=console,
         title_text=title,
-        header_text=header or None,
+        header_text=_header(header),
         footer_text=footer or None,
         width=_box_width(width),
         styles=_CHOOSER_STYLES,
@@ -164,7 +168,7 @@ def confirm(
         default_index=0 if default else 1,
         console=console,
         title_text=title or None,
-        header_text=header or None,
+        header_text=_header(header),
         width=_box_width(width),
         styles=_DANGER_CONFIRM_STYLES if danger else _CONFIRM_STYLES,
     )
@@ -188,7 +192,7 @@ def edit_text(
         validators=list(validators),
         console=console,
         title_text=title or None,
-        header_text=header or None,
+        header_text=_header(header),
         width=_box_width(width),
         styles=_INPUT_STYLES,
     )
@@ -214,7 +218,7 @@ def choose_dir(
         exclude_hidden=True,
         console=console,
         title_text=title,
-        header_text=full_header,
+        header_text=_header(full_header),
         width=_box_width(width),
         styles=_CHOOSER_STYLES,
     )

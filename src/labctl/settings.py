@@ -123,6 +123,7 @@ class Setting:
     name: str
     description: str
     default: str
+    label: str = ""
     is_dir: bool = False
     needs: str = ""  # a folder the directory must have
     git_root: bool = False  # the directory must be the root of a git repository
@@ -137,6 +138,7 @@ SETTINGS: dict[str, Setting] = {
             "lab_config",
             "The lab config (holds nodes/; the root of a git repo)",
             "",
+            label="Lab Config Directory",
             is_dir=True,
             needs="nodes",
             git_root=True,
@@ -145,6 +147,7 @@ SETTINGS: dict[str, Setting] = {
             "helper_image",
             "Helper container image for node file/volume work (GNU tar + coreutils + bash)",
             DEFAULT_HELPER,
+            label="Docker Helper Image",
             required=False,
             is_image=True,
         ),
