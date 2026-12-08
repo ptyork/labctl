@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +8,7 @@ import click
 from rich.markup import escape
 
 from labctl.cli import menu
-from labctl.cli.common import save_setting
+from labctl.cli.common import is_terminal, save_setting
 from labctl.click import DebugOptions
 from labctl.console import console
 from labctl.repo import ORIGIN, RepoError, connect_origin, create_on_github, init_lab_config
@@ -79,7 +78,7 @@ def _make_it_the_lab_config(root: Path) -> None:
         console.print(f"{setting.name}: already {escape(current)}")
     elif (
         not current
-        or sys.stdin.isatty()
+        or is_terminal()
         and menu.confirm(f"{setting.name} is {current}. Make it {root}?")
     ):
         save_setting(setting, str(root))

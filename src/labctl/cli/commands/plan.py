@@ -10,7 +10,7 @@ import click
 from rich.markup import escape
 
 from labctl.cli import menu
-from labctl.cli.common import load_settings
+from labctl.cli.common import is_terminal, load_settings
 from labctl.cli.prompts import ask_restore, prompt_value
 from labctl.cli.render import (
     choice_label,
@@ -149,10 +149,11 @@ def _run(
         raise click.ClickException(str(exc)) from exc
 
     secrets = Secrets.load(settings.secrets_file)
-    prompt = prompt_value if sys.stdin.isatty() else None
+    tty = is_terminal()
+    prompt = prompt_value if tty else None
     try:
         fetched = repo.fetch()
-        ask_ff = _ask_fast_forward if sys.stdin.isatty() and not yes else None
+        ask_ff = _ask_fast_forward if tty and not yes else None
         caught_up = catch_up(repo, options.ff, applying=not dry_run, ask=ask_ff)
         if caught_up.warning:
             console.print(f"[yellow]![/] {escape(caught_up.warning)}")
@@ -162,7 +163,7 @@ def _run(
         # apply pins the working tree as it is now: what it plans, ships, and commits once applied
         tree = None if dry_run else repo.snapshot(scope)
         with collect(settings, scope, secrets, prompt, repo, tree) as collected:
-            ask = ask_restore if sys.stdin.isatty() and not (dry_run or yes) else None
+            ask = ask_restore if tty and not (dry_run or yes) else None
             planned = _plan_and_render(collected, options, notices, ask)
             if planned.reasons:
                 sys.exit(1)
@@ -172,7 +173,7 @@ def _run(
         if not targets:
             console.print("Nothing to apply.")
             return False
-        planned, asked = _answer_conflicts(planned, sys.stdin.isatty())
+        planned, asked = _answer_conflicts(planned, tty)
         if (planned.confirm or asked) and not yes:
             _confirm(planned.confirm)
         assert planned.tree is not None
@@ -252,7 +253,7 @@ def _answer_conflicts(planned: Planned, terminal: bool) -> tuple[Planned, bool]:
 
 def _confirm(reasons: Sequence[str]) -> None:
     """Ask in a terminal; without one, --yes is needed."""
-    if not sys.stdin.isatty():
+    if not is_terminal():
         raise click.ClickException(
             f"The plan has {', '.join(reasons)}; confirm in a terminal, or pass --yes"
         )

@@ -7,14 +7,36 @@ import click
 from rich.markup import escape
 
 from labctl.cli import menu
+from labctl.click import AliasedGroup
 from labctl.console import console
 from labctl.envfile import VAR_NAME
 from labctl.settings import Secrets, Settings, SettingsError, secrets_file
 
 
-@click.group(name="secrets")
+@click.group(name="secrets", cls=AliasedGroup)
 def secrets_cmd() -> None:
     """View and edit secrets (secrets.toml): [global] values and per-node overrides."""
+
+
+@secrets_cmd.command(name="list")
+@click.option("--node", "-n", help="Only secrets effective on this node (override or global).")
+def secrets_list(node: str | None) -> None:
+    """List secret keys and their scopes (values are not printed)."""
+    secrets = Secrets.load(secrets_file())
+    if node:
+        rows: list[tuple[str, str]] = []
+        keys = sorted(set(secrets.global_) | set(secrets.nodes.get(node, {})))
+        for key in keys:
+            scope = node if key in secrets.nodes.get(node, {}) else "global"
+            rows.append((scope, key))
+    else:
+        rows = [(_scope(n), key) for n, key, _ in secrets.entries()]
+    if not rows:
+        console.print("No secrets set")
+        return
+    width = max(len(scope) for scope, _ in rows)
+    for scope, key in rows:
+        console.print(f"{escape(scope).ljust(width)}  {escape(key)}", highlight=False)
 
 
 @secrets_cmd.command(name="get")
@@ -47,7 +69,27 @@ def secrets_set(key: str, value: str | None, node: str | None) -> None:
     secrets = Secrets.load(path)
     secrets.table(node)[key] = value
     secrets.save(path)
-    console.print(f"[green]✓[/] {key} set ({_scope(node)}) in {path}")
+    console.print(f"[green]✓[/] {escape(key)} set ({escape(_scope(node))}) in {escape(str(path))}")
+
+
+@secrets_cmd.command(name="unset")
+@click.argument("key")
+@click.option("--node", "-n", help="Remove the override for this node instead of the global value.")
+def secrets_unset(key: str, node: str | None) -> None:
+    """Remove a secret (global unless --node). Exits 1 when it is not set in that scope."""
+    path = secrets_file()
+    secrets = Secrets.load(path)
+    table = secrets.nodes.get(node, {}) if node else secrets.global_
+    if key not in table:
+        click.echo(f"{key} is not set{f' for {node}' if node else ' globally'}", err=True)
+        sys.exit(1)
+    del table[key]
+    if node and not table:
+        secrets.nodes.pop(node, None)
+    secrets.save(path)
+    console.print(
+        f"[green]✓[/] {escape(key)} removed ({escape(_scope(node))}) from {escape(str(path))}"
+    )
 
 
 @secrets_cmd.command(name="edit")

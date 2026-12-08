@@ -17,7 +17,13 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.text import Text
 
-from labctl.cli.common import is_terminal, load_settings, services_option, target_nodes
+from labctl.cli.common import (
+    confirm_or_yes,
+    is_terminal,
+    load_settings,
+    services_option,
+    target_nodes,
+)
 from labctl.click import AliasedGroup, DebugOptions
 from labctl.compose import ComposeError
 from labctl.console import console
@@ -37,6 +43,7 @@ from labctl.stack import (
     show_logs,
     target_services,
 )
+from labctl.state import ALL
 
 targets_argument = click.argument("targets", nargs=-1, required=True, metavar="NODE[/STACK]...|all")
 
@@ -62,9 +69,12 @@ def up_cmd(targets: tuple[str, ...], services: tuple[str, ...], **kwargs: Any) -
 @node_cmd.command(name="down")
 @targets_argument
 @services_option
+@click.option("--yes", "-y", is_flag=True, help="Do not ask before taking down all nodes.")
 @DebugOptions().options
-def down_cmd(targets: tuple[str, ...], services: tuple[str, ...], **kwargs: Any) -> None:
+def down_cmd(targets: tuple[str, ...], services: tuple[str, ...], yes: bool, **kwargs: Any) -> None:
     """Stop and remove the stacks' containers (or some services'), last stack first."""
+    if ALL in targets and not services:
+        confirm_or_yes("Take down every stack on all nodes?", yes, "Cancelled")
     _compose(targets, services, "down", reverse=True)
 
 

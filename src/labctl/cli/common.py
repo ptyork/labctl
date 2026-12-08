@@ -60,7 +60,7 @@ def confirm_or_yes(question: str, yes: bool, refused: str, about: str = "") -> N
     """
     if yes:
         return
-    if not sys.stdin.isatty():
+    if not is_terminal():
         raise click.ClickException("Confirm in a terminal, or pass --yes")
     console.print(about)
     if not menu.confirm(question):
@@ -80,7 +80,7 @@ def load_settings() -> Settings:
     try:
         return _apply_node_configs(Settings.load())
     except LabConfigUnset as exc:
-        if not sys.stdin.isatty():
+        if not is_terminal():
             raise click.ClickException(
                 f"{exc}. Set {LAB_CONFIG_ENV}, run 'labctl settings set lab_config DIR', "
                 "or set one up with 'labctl init DIR'"
@@ -146,9 +146,13 @@ def save_setting(setting: Setting, value: str) -> None:
         values.pop(setting.name, None)
     write_config(path, values)
     if cleaned:
-        console.print(f"[green]✓[/] {setting.name} = {escape(cleaned)}, saved to {path}")
+        console.print(
+            f"[green]✓[/] {setting.name} = {escape(cleaned)}, saved to {escape(str(path))}"
+        )
+    elif setting.default:
+        console.print(f"[green]✓[/] {setting.name} reset to default in {escape(str(path))}")
     else:
-        console.print(f"[green]✓[/] {setting.name} reset to default in {path}")
+        console.print(f"[green]✓[/] {setting.name} unset in {escape(str(path))}")
 
 
 #############################################################################

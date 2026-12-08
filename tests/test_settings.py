@@ -97,7 +97,13 @@ def test_without_a_lab_config_a_terminal_chooses_one(
     with pytest.raises(click.ClickException, match=f"Set {LAB_CONFIG_ENV}"):
         load_settings()
 
+    # Piped stdout also behaves like non-TTY (never opens TUI menus into a pipe).
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    with pytest.raises(click.ClickException, match=f"Set {LAB_CONFIG_ENV}"):
+        load_settings()
+
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     chosen[:] = [None]
     with pytest.raises(click.ClickException, match="No lab config chosen"):
         load_settings()
@@ -276,3 +282,64 @@ def test_config_file_respects_xdg_config_home(
     assert config_file() == tmp_path / "xdg" / "labctl" / "labctl.toml"
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     assert config_file() == Path.home() / ".config" / "labctl" / "labctl.toml"
+
+
+def test_secrets_and_settings_cli_symmetry_and_aliases(tmp_path: Path, config: Path) -> None:
+    from click.testing import CliRunner
+
+    from labctl.cli.commands.secrets import secrets_cmd
+    from labctl.cli.commands.settings import settings_cmd
+
+    runner = CliRunner()
+    root = lab_config(tmp_path / "root")
+
+    # settings: list, get (requires NAME), set, unset, and AliasedGroup prefix matching
+    res = runner.invoke(settings_cmd, ["l"])
+    assert res.exit_code == 0 and "lab_config" in res.output and "(unset)" in res.output
+    assert "(default)" in res.output
+    assert runner.invoke(settings_cmd, ["get", "lab_config"]).exit_code == 1
+    assert runner.invoke(settings_cmd, ["set", "lab_config", str(root)]).exit_code == 0
+    assert runner.invoke(settings_cmd, ["get", "lab_config"]).output.strip() == str(root)
+    assert runner.invoke(settings_cmd, ["set", "helper_image", "my/img:1"]).exit_code == 0
+    assert runner.invoke(settings_cmd, ["unset", "helper_image"]).exit_code == 0
+    assert runner.invoke(settings_cmd, ["unset", "helper_image"]).exit_code == 1
+
+    # secrets: list (no values!), get, set, unset, and AliasedGroup prefix matching
+    assert "No secrets set" in runner.invoke(secrets_cmd, ["l"]).output
+    assert runner.invoke(secrets_cmd, ["set", "API_KEY", "super-secret"]).exit_code == 0
+    assert (
+        runner.invoke(secrets_cmd, ["set", "NODE_KEY", "node-secret", "-n", "cirdan"]).exit_code
+        == 0
+    )
+    listed = runner.invoke(secrets_cmd, ["list"])
+    assert listed.exit_code == 0
+    assert "API_KEY" in listed.output and "NODE_KEY" in listed.output
+    assert "super-secret" not in listed.output and "node-secret" not in listed.output
+    assert runner.invoke(secrets_cmd, ["get", "API_KEY"]).output.strip() == "super-secret"
+    assert runner.invoke(secrets_cmd, ["unset", "NODE_KEY", "-n", "cirdan"]).exit_code == 0
+    assert runner.invoke(secrets_cmd, ["unset", "NODE_KEY", "-n", "cirdan"]).exit_code == 1
+    assert runner.invoke(secrets_cmd, ["unset", "API_KEY"]).exit_code == 0
+
+
+def test_node_down_all_requires_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from click.testing import CliRunner
+
+    from labctl.cli.commands import node as node_mod
+
+    called: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    monkeypatch.setattr(
+        node_mod,
+        "_compose",
+        lambda targets, services, *args, **kwargs: called.append((targets, services)),
+    )
+    runner = CliRunner()
+
+    # Non-TTY `node down all` refuses without --yes.
+    res = runner.invoke(node_mod.node_cmd, ["down", "all"])
+    assert res.exit_code == 1 and "pass --yes" in res.output and called == []
+
+    # `--yes` proceeds; single node or `-s` proceeds without asking.
+    assert runner.invoke(node_mod.node_cmd, ["down", "all", "--yes"]).exit_code == 0
+    assert runner.invoke(node_mod.node_cmd, ["down", "bill"]).exit_code == 0
+    assert runner.invoke(node_mod.node_cmd, ["down", "all", "-s", "plex"]).exit_code == 0
+    assert called == [(("all",), ()), (("bill",), ()), (("all",), ("plex",))]
