@@ -283,7 +283,7 @@ def test_add_node_dialog_warns_and_loops_on_missing_ssh_or_unreachable(
     )
     (repo / ".git").mkdir()
 
-    # 1) Missing from ssh config: No returns to dialog; Yes does blank add.
+    # 1) Missing from ssh config with import=False: No returns to dialog; Yes creates full node.
     dialog_calls: list[str] = []
     answers = iter([False, True])
 
@@ -297,7 +297,7 @@ def test_add_node_dialog_warns_and_loops_on_missing_ssh_or_unreachable(
             "APPDATA_DIR": "/srv/app",
             "ssh_user": "",
             "helper_image": "",
-            "import_stacks": True,
+            "import_stacks": False,
         }
 
     warnings: list[str] = []
@@ -315,15 +315,16 @@ def test_add_node_dialog_warns_and_loops_on_missing_ssh_or_unreachable(
     assert dialog_calls == ["", "gaga"]  # returned to dialog with entered name preserved
     assert len(warnings) == 2 and "not found in ~/.ssh/config" in warnings[0]
     assert (repo / "nodes" / "gaga" / "node.env").is_file()
+    assert (repo / "nodes" / "gaga" / "docker-compose.yml").is_file()
 
-    # 2) In ssh config, import=True, unreachable: No returns to dialog, Esc cancels without adding.
+    # 2) Not in ssh config, import=True, unreachable: warns once, No -> dialog, Esc -> cancel.
     dialog_rounds = iter(
         [
             {
                 "name": "downhost",
                 "DEPLOY_DIR": "/srv/docker",
                 "APPDATA_DIR": "/srv/app",
-                "ssh_user": "",
+                "ssh_user": "paul",
                 "helper_image": "",
                 "import_stacks": True,
             },
@@ -331,7 +332,7 @@ def test_add_node_dialog_warns_and_loops_on_missing_ssh_or_unreachable(
         ]
     )
     monkeypatch.setattr(menu, "run_dialog", lambda *a, **kw: next(dialog_rounds))
-    monkeypatch.setattr(settings_mod, "in_ssh_config", lambda host: True)
+    monkeypatch.setattr(settings_mod, "in_ssh_config", lambda host: False)
     monkeypatch.setattr(
         settings_mod,
         "read_host",
@@ -345,4 +346,5 @@ def test_add_node_dialog_warns_and_loops_on_missing_ssh_or_unreachable(
     )
     settings_mod._add_node_dialog(Settings(lab_config=repo, config_dir=tmp_path), ["cirdan"])
     assert len(warnings) == 1 and "not reachable" in warnings[0]
+    assert "not in ~/.ssh/config" in warnings[0]
     assert not (repo / "nodes" / "downhost").exists()

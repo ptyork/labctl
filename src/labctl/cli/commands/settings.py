@@ -585,20 +585,9 @@ def _add_node_dialog(repo: Settings, others: list[str]) -> None:
             continue
 
         host = None
-        if not in_ssh_config(name_val):
-            proceed = menu.confirm(
-                f"Add {name_val} anyway?",
-                default=False,
-                title=f"Warning: {name_val}",
-                header=(
-                    f"'{name_val}' was not found in ~/.ssh/config. Continuing adds a blank node."
-                ),
-                width=menu.SETTINGS_WIDTH,
-            )
-            if not proceed:
-                continue
-        elif import_val:
-            use_ssh_user(name_val, ssh_val or shared_cfg.ssh_user)
+        use_ssh_user(name_val, ssh_val or shared_cfg.ssh_user)
+        in_cfg = in_ssh_config(name_val)
+        if import_val:
             reason = ""
             try:
                 host = read_host(name_val)
@@ -608,21 +597,36 @@ def _add_node_dialog(repo: Settings, others: list[str]) -> None:
                     reason = f"{name_val}: no docker compose found on host."
             except RemoteError as exc:
                 host = None
-                reason = f"{name_val}: not reachable ({exc})."
+                extra = " (also not in ~/.ssh/config)" if not in_cfg else ""
+                reason = f"{name_val}: not reachable{extra}: {exc}."
             if reason:
                 proceed = menu.confirm(
-                    f"Add {name_val} anyway?",
+                    f"Add {name_val} anyway (without importing)?",
                     default=False,
                     title=f"Warning: {name_val}",
-                    header=f"{reason} Continuing adds a blank node without importing.",
+                    header=(
+                        f"{reason} Continuing creates nodes/{name_val}/ with an empty compose file."
+                    ),
                     width=menu.SETTINGS_WIDTH,
                 )
                 if not proceed:
                     Remote.close_all([name_val])
                     continue
                 host = None
+        elif not in_cfg:
+            proceed = menu.confirm(
+                f"Add {name_val} anyway?",
+                default=False,
+                title=f"Warning: {name_val}",
+                header=(
+                    f"'{name_val}' was not found in ~/.ssh/config. "
+                    f"Continuing creates nodes/{name_val}/ with an empty compose file."
+                ),
+                width=menu.SETTINGS_WIDTH,
+            )
+            if not proceed:
+                continue
 
-        use_ssh_user(name_val, ssh_val or shared_cfg.ssh_user)
         try:
             try:
                 added = add_node(
