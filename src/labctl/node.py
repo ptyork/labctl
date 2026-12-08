@@ -50,16 +50,8 @@ _INSPECT_ARCHIVE_REUSE = f"""\
 set -eu
 staging="$1"; shift
 mkdir -p /x/.labctl
-t1=$(mktemp /x/.labctl/.reflink.XXXXXX)
-t2="${{t1}}.c"
-printf x > "$t1"
-if cp --reflink=always -- "$t1" "$t2" 2>/dev/null; then
-  printf 'cow\\t1\\n'
-else
-  printf 'cow\\t0\\n'
-fi
-rm -f -- "$t1" "$t2"
 stamp='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]'
+sample=""
 for pair in "$@"; do
   src_key="${{pair%%=*}}"
   dst_key="${{pair#*=}}"
@@ -83,10 +75,33 @@ for pair in "$@"; do
   fi
   if [ "$reason" = "migrated" ]; then
     printf 'reuse\\t%s\\t%s\\t%s\\n' "$src_key" "$dst_key" "$entry"
+    if [ -z "$sample" ]; then
+      sample=$(find "$best" -type f -size +0c -print -quit 2>/dev/null || true)
+    fi
   else
     printf 'skip\\t%s\\t%s\\t%s\\n' "$dst_key" "$entry" "${{reason:-unknown}}"
   fi
 done
+t2=$(mktemp /x/.labctl/.reflink.XXXXXX)
+rm -f -- "$t2"
+if [ -n "$sample" ]; then
+  if cp --reflink=always -- "$sample" "$t2" 2>/dev/null; then
+    printf 'cow\\t1\\n'
+  else
+    printf 'cow\\t0\\n'
+  fi
+else
+  t1="${{t2}}.s"
+  dd if=/dev/urandom of="$t1" bs=128K count=1 2>/dev/null
+  sync
+  if cp --reflink=always -- "$t1" "$t2" 2>/dev/null; then
+    printf 'cow\\t1\\n'
+  else
+    printf 'cow\\t0\\n'
+  fi
+  rm -f -- "$t1"
+fi
+rm -f -- "$t2"
 """
 
 # In the helper, on /x: parallel CoW reflink clone of archive entries into staging/<src_key>.
@@ -110,9 +125,8 @@ for spec in "$@"; do
   mkdir -p "$dst"
   (
     cd "$src"
-    mk='dst="$1"; shift; for d in "$@"; do mkdir -p "$dst/$d"; done'
     cp_cmd='dst="$1"; shift; cp -a --reflink=auto --parents -- "$@" "$dst" && printf "%d\\n" "$#"'
-    find . -mindepth 1 -type d -print0 | xargs -0 -r -n 500 bash -c "$mk" _ "$dst"
+    find . -mindepth 1 -type d -print0 | (cd "$dst" && xargs -0 -r -n 500 mkdir -p --)
     find . ! -type d -print0 | xargs -0 -r -n 200 -P "$procs" bash -c "$cp_cmd" _ "$dst"
   )
 done
