@@ -264,3 +264,15 @@ def test_check_value_helper_image() -> None:
     assert check_value(setting, "registry.lan/debian:bookworm-slim@sha256:abc") is None
     assert check_value(setting, "has space") is not None
     assert check_value(setting, "--privileged") is not None
+
+
+def test_config_file_respects_xdg_config_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from labctl.settings import config_file
+
+    monkeypatch.delenv("LABCTL_CONFIG_FILE", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    assert config_file() == tmp_path / "xdg" / "labctl" / "labctl.toml"
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    assert config_file() == Path.home() / ".config" / "labctl" / "labctl.toml"

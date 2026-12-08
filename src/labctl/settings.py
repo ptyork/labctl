@@ -114,7 +114,11 @@ SETTINGS: dict[str, Setting] = {
 
 def config_file() -> Path:
     override = os.environ.get("LABCTL_CONFIG_FILE", "").strip()
-    return Path(override).expanduser() if override else Path.home() / ".config/labctl/labctl.toml"
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "labctl" / "labctl.toml"
 
 
 def secrets_file() -> Path:

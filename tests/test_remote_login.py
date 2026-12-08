@@ -77,16 +77,26 @@ def test_without_a_terminal_nothing_is_asked(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_a_user_from_the_lab_config_goes_before_the_alias() -> None:
-    assert Remote("samwise", user="root").argv("id")[-4:] == ["-l", "root", "samwise", "id"]
-    assert Remote("frodo").argv("id")[-2:] == ["frodo", "id"]  # ~/.ssh/config's user
+    assert Remote("samwise", user="root").argv("id")[-4:] == ["-l", "root", "samwise", "sh -c id"]
+    assert Remote("frodo").argv("id")[-2:] == ["frodo", "sh -c id"]  # ~/.ssh/config's user
+
+
+def test_ssh_options_include_pid_control_path_keepalives_and_posix_wrap() -> None:
+    argv = Remote("frodo").argv("cd /srv && ls")
+    assert f"ControlPath={remote_module.CONTROL_PATH}" in argv
+    assert str(remote_module.os.getpid()) in remote_module.CONTROL_PATH
+    assert f"ServerAliveInterval={remote_module.SERVER_ALIVE_INTERVAL}" in argv
+    assert f"ServerAliveCountMax={remote_module.SERVER_ALIVE_COUNT_MAX}" in argv
+    assert argv[-1] == "sh -c 'cd /srv && ls'"
 
 
 def test_node_remote_takes_the_user_set_for_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(remote_module.socket, "gethostname", lambda: "aragorn")
+    monkeypatch.setattr(remote_module.socket, "gethostname", lambda: "aragorn.local")
     set_ssh_users({"samwise": "root", "frodo": "", "aragorn": "me"})
     assert node_remote("samwise").user == "root"
     assert node_remote("frodo").user == ""
     assert node_remote("aragorn").local and node_remote("aragorn").user == ""  # no ssh
+    assert node_remote("aragorn.local").local
     use_ssh_user("frodo", "paul")
     use_ssh_user("samwise", "")
     assert (node_remote("frodo").user, node_remote("samwise").user) == ("paul", "")

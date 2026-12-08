@@ -89,10 +89,10 @@ def local_ip() -> str:
             ["ip", "-4", "route", "show", "default"], capture_output=True, text=True
         ).stdout
     except OSError:
-        return ""
+        return _socket_local_ip()
     route = default_route(routes)
     if route is None:
-        return ""
+        return _socket_local_ip()
     device, source = route
     if source:
         return source
@@ -102,7 +102,18 @@ def local_ip() -> str:
         text=True,
     ).stdout
     match = re.search(r"\binet (\d+\.\d+\.\d+\.\d+)", addresses)
-    return match.group(1) if match else ""
+    return match.group(1) if match else _socket_local_ip()
+
+
+def _socket_local_ip() -> str:
+    """Fallback local IPv4 via an unconnected UDP socket (no packets sent; works on macOS/BSD)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("1.1.1.1", 80))
+            addr = str(sock.getsockname()[0])
+            return "" if addr.startswith(("127.", "169.254.")) else addr
+    except OSError:
+        return ""
 
 
 def default_route(routes: str) -> tuple[str, str] | None:

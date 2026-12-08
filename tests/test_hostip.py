@@ -80,3 +80,31 @@ def test_upload_passes_no_same_owner(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(Remote, "_pipe", lambda self, src, sink, what: seen.append(sink))
     Remote("cirdan").upload(tmp_path, "/srv/docker")
     assert "--no-same-owner" in seen[0][-1]
+
+
+def test_local_ip_falls_back_to_udp_socket_when_ip_tool_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from labctl import hostip
+
+    monkeypatch.setattr(hostip, "in_wsl", lambda: False)
+
+    def no_ip(*args: object, **kwargs: object) -> object:
+        raise FileNotFoundError("ip")
+
+    class FakeSock:
+        def __enter__(self) -> FakeSock:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def connect(self, addr: tuple[str, int]) -> None:
+            pass
+
+        def getsockname(self) -> tuple[str, int]:
+            return ("10.11.12.77", 54321)
+
+    monkeypatch.setattr(hostip.subprocess, "run", no_ip)
+    monkeypatch.setattr(hostip.socket, "socket", lambda *a, **kw: FakeSock())
+    assert hostip.local_ip() == "10.11.12.77"

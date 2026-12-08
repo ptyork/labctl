@@ -30,8 +30,12 @@ logger = logging.getLogger(__name__)
 
 # Seconds ssh waits for a node to answer.
 CONNECT_TIMEOUT = 10
-# Shared connections: where their sockets are, and how long one outlives its last use (seconds).
-CONTROL_PATH = "~/.ssh/labctl-%C"
+# Keepalive probe cadence so a dropped link fails in ~90s instead of hanging indefinitely.
+SERVER_ALIVE_INTERVAL = 30
+SERVER_ALIVE_COUNT_MAX = 3
+# Shared connections: per-process socket path so concurrent labctl runs cannot close each other's
+# masters, and how long one outlives its last use (seconds).
+CONTROL_PATH = f"~/.ssh/labctl-{os.getpid()}-%C"
 CONTROL_PERSIST = 120
 # A master opened with a prompt: kept while the run lasts (closed by close_all), at most this
 # long idle should the run end without closing it.
@@ -107,7 +111,7 @@ class Remote:
     user: str = ""  # the ssh user (``-l``); "": ~/.ssh/config's
 
     def argv(self, command: str, tty: bool = False) -> list[str]:
-        """The argv running a shell command on the node."""
+        """The argv running a POSIX shell command on the node."""
         if self.local:
             return ["sh", "-c", command]
         return [
@@ -115,7 +119,7 @@ class Remote:
             *_ssh_options(self.connect_timeout),
             *(["-t"] if tty else []),
             *_destination(self.host, self.user),
-            command,
+            _posix_wrap(command),
         ]
 
     def _logged_in(self, code: int, stderr: str) -> bool:
@@ -227,7 +231,7 @@ class Remote:
                 "-tt",
                 "-q",
                 *_destination(self.host, self.user),
-                command,
+                _posix_wrap(command),
             ]
         )
         return subprocess.Popen(
@@ -257,10 +261,19 @@ def relay(source: Remote, read: Sequence[str], target: Remote, write: Sequence[s
     first = subprocess.Popen(
         source.argv(shlex.join(read)), stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
+    first_err: list[bytes] = []
+
+    def _drain() -> None:
+        if first.stderr is not None:
+            first_err.append(first.stderr.read())
+
+    drainer = threading.Thread(target=_drain, daemon=True)
+    drainer.start()
     second = subprocess.run(target.argv(shlex.join(write)), stdin=first.stdout, capture_output=True)
     if first.stdout:
         first.stdout.close()
-    read_errors = first.stderr.read() if first.stderr else b""
+    drainer.join()
+    read_errors = b"".join(first_err)
     if first.wait() or second.returncode:
         errors = (read_errors + second.stderr).decode(errors="replace").strip()
         raise RemoteError(f"copy {source.host} → {target.host} failed: {errors}")
@@ -289,9 +302,21 @@ def use_ssh_user(node: str, user: str) -> None:
         _ssh_users.pop(node, None)
 
 
+def _is_local_host(node: str) -> bool:
+    """Whether ``node`` names this machine (matching either full hostname or short label)."""
+    target = node.lower()
+    host = socket.gethostname().lower()
+    return target == host or target == host.split(".", 1)[0]
+
+
+def _posix_wrap(command: str) -> str:
+    """Run ``command`` under POSIX ``sh -c`` so non-POSIX remote login shells (fish/csh) work."""
+    return f"sh -c {shlex.quote(command)}"
+
+
 def node_remote(node: str, connect_timeout: int = CONNECT_TIMEOUT) -> Remote:
     """The node's shell. The node named like this machine (ignoring case) is run locally."""
-    local = node.lower() == socket.gethostname().lower()
+    local = _is_local_host(node)
     return Remote(node, local, connect_timeout, "" if local else _ssh_users.get(node, ""))
 
 
@@ -301,7 +326,16 @@ def _destination(host: str, user: str) -> list[str]:
 
 
 def _ssh_options(connect_timeout: int = CONNECT_TIMEOUT) -> list[str]:
-    options = ["-o", "BatchMode=yes", "-o", f"ConnectTimeout={connect_timeout}"]
+    options = [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        f"ConnectTimeout={connect_timeout}",
+        "-o",
+        f"ServerAliveInterval={SERVER_ALIVE_INTERVAL}",
+        "-o",
+        f"ServerAliveCountMax={SERVER_ALIVE_COUNT_MAX}",
+    ]
     if os.name != "nt":
         options += [
             "-o",
@@ -365,6 +399,10 @@ def login(host: str, connect_timeout: int = CONNECT_TIMEOUT, user: str = "") -> 
                 "ssh",
                 "-o",
                 f"ConnectTimeout={connect_timeout}",
+                "-o",
+                f"ServerAliveInterval={SERVER_ALIVE_INTERVAL}",
+                "-o",
+                f"ServerAliveCountMax={SERVER_ALIVE_COUNT_MAX}",
                 "-o",
                 "ControlMaster=yes",
                 "-o",
