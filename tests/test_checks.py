@@ -687,14 +687,12 @@ def test_missing_file_mounts_inside_managed_root_block_on_add_and_update(
         )
     }
 
-    # On Update: known file types + read-only mount block, while sites/example.com does NOT block.
+    # On Update: known file types block; a folder (read-only or not) is Docker's to make.
     findings, _ = check_paths([Update("traefik", "cirdan")], want, {"cirdan": want["cirdan"].state})
     blocked = [f.message for f in findings if f.level is Level.BLOCK]
-    assert len(blocked) == 3
-    assert any("acme.json does not exist; create this file" in m for m in blocked)
-    assert any("Caddyfile does not exist; create this file" in m for m in blocked)
-    assert any("custom-ro does not exist (mounted read-only)" in m for m in blocked)
-    assert not any("example.com" in m for m in blocked)
+    assert len(blocked) == 2
+    assert any("acme.json does not exist and looks like a file" in m for m in blocked)
+    assert any("Caddyfile does not exist and looks like a file" in m for m in blocked)
 
     # On Add + Restore covering traefik/: restored paths do not block.
     restore = Restore(
@@ -704,3 +702,75 @@ def test_missing_file_mounts_inside_managed_root_block_on_add_and_update(
         [Add("traefik", "cirdan"), restore], want, {"cirdan": NodeState.of("cirdan")}
     )
     assert not any(f.level is Level.BLOCK for f in findings)
+
+
+def binds(node: str, root: str, *sources: str) -> Desired:
+    """A node running ``app``, which mounts these folders under the managed root."""
+    volumes = [{"type": "bind", "source": f"{root}/{s}", "target": f"/{s}"} for s in sources]
+    config = {"services": {"app": {"volumes": volumes}}}
+    env = CompiledEnv(values={"DEPLOY_DIR": "/x", "APPDATA_DIR": root})
+    return Desired(node, Path("/u"), env, {"": config}, reduce_config(node, config, root), {})
+
+
+def check_app_move(have: Sequence[str], want: Sequence[str]) -> list[Finding]:
+    source, target = binds("frodo", ROOT_A, *have), binds("cirdan", ROOT_B, *want)
+    move = Migrate(tuple(have), "frodo", "cirdan", ("app",), ("app",))
+    recorded = {"frodo": source.state, "cirdan": NodeState.of("cirdan")}
+    return check_paths([move], {"frodo": source, "cirdan": target}, recorded)[0]
+
+
+def test_a_symlinked_mount_inside_another_mount_blocks(fake_probe: FakeProbe) -> None:
+    fake_probe["frodo"][f"{ROOT_A}/app"] = PathInfo("dir", 10)
+    fake_probe["frodo"][f"{ROOT_A}/app/cache"] = PathInfo(
+        "dir", 10, link="/mnt/ssd/cache", real_path="/mnt/ssd/cache"
+    )
+    (finding,) = check_app_move(["app", "app/cache"], ["app", "app/cache"])
+    assert finding.level is Level.BLOCK and "only the link would be copied" in finding.message
+
+
+def test_migrate_target_behind_a_symlink(fake_probe: FakeProbe) -> None:
+    """A link to an empty folder is used; a linked parent folder blocks."""
+    fake_probe["frodo"][f"{ROOT_A}/a/app"] = PathInfo("dir", 10)
+    fake_probe["cirdan"][f"{ROOT_B}/a/app"] = PathInfo(
+        "empty", link="/mnt/ssd/app", real_path="/mnt/ssd/app"
+    )
+    (finding,) = check_app_move(["a/app"], ["a/app"])
+    assert finding.level is Level.INFO and "the data goes there" in finding.message
+
+    fake_probe["cirdan"][f"{ROOT_B}/a"] = PathInfo("dir", link="/mnt/ssd", real_path="/mnt/ssd")
+    (finding,) = check_app_move(["a/app"], ["a/app"])
+    assert finding.level is Level.BLOCK and "symlinked parent" in finding.message
+
+
+def test_space_for_a_linked_target_counts_where_the_link_goes() -> None:
+    source, target = binds("frodo", ROOT_A, "app"), binds("cirdan", ROOT_B, "app")
+    probes = {
+        "frodo": {f"{ROOT_A}/app": PathInfo("dir", 10)},
+        "cirdan": {f"{ROOT_B}/app": PathInfo("empty", link="/ssd/app", real_path="/ssd/app")},
+    }
+    move = Migrate(("app",), "frodo", "cirdan", ("app",), ("app",))
+    desired_ = {"frodo": source, "cirdan": target}
+    needed = space_needed([move], [], desired_, {"frodo": source.state}, probes, probes)
+    assert needed == {"cirdan": {"/ssd/app": (10, ("app",))}}
+
+
+def test_file_mounts_of_a_migrated_service(fake_probe: FakeProbe) -> None:
+    """A file the target mounts and the migrate does not bring blocks; one it brings does not."""
+    fake_probe["frodo"][f"{ROOT_A}/app"] = PathInfo("dir", 10)
+    (finding,) = check_app_move(["app"], ["app", "app/own.yml", "conf/new.yml"])
+    assert finding.level is Level.BLOCK and "conf/new.yml does not exist" in finding.message
+
+
+def test_file_mounts_docker_made_a_folder_of_and_names_left_alone(fake_probe: FakeProbe) -> None:
+    want = {"cirdan": binds("cirdan", ROOT_B, "prometheus.yml", "run/app.sock", "pihole/hosts")}
+    fake_probe["cirdan"][f"{ROOT_B}/prometheus.yml"] = PathInfo("empty")
+    (finding,), _ = check_paths([Add("app", "cirdan")], want, {"cirdan": NodeState.of("cirdan")})
+    assert finding.level is Level.WARN and "is an empty folder" in finding.message
+
+
+def test_rename_onto_a_symlink_to_an_empty_folder_blocks(fake_probe: FakeProbe) -> None:
+    rename = Move("cirdan", DATA, "plexms", "plex", f"{ROOT_B}/plexms", f"{ROOT_B}/plex", ("plex",))
+    fake_probe["cirdan"][f"{ROOT_B}/plexms"] = PathInfo("dir", 10)
+    fake_probe["cirdan"][f"{ROOT_B}/plex"] = PathInfo("empty", link="/ssd/p", real_path="/ssd/p")
+    (finding,), _ = check_paths([], DESIRED, RECORDED, moves=[rename])
+    assert finding.level is Level.BLOCK and "remove it first" in finding.message

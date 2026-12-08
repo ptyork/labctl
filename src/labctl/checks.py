@@ -2,7 +2,10 @@
 
 - Bind sources outside the managed root on the target: must already exist (nothing creates them;
   Docker would make an empty root-owned directory).
-- Migrate source data: should exist, with its size shown.
+- Single-file mounts under the managed root: must exist or arrive with a migrate or restore (Docker
+  would make a folder in their place).
+- Migrate source data: must exist, with its size shown. A symlinked mount is measured and copied
+  where it points.
 - Migrate target data under the managed root: existing data is moved aside (needs --replace-stale).
 - Add of a stateful service: existing data on the target is reused.
 - Moves (relocated roots, renamed data): the source should exist; the target must not hold data
@@ -87,7 +90,8 @@ done
 """
 
 # Known file extensions and extensionless filenames for detecting missing single-file mounts
-# inside managed roots (avoiding false positives on directories like sites/example.com).
+# inside managed roots. Left out: names that are as often folders (sites/example.com, hosts) and
+# what an app makes when it runs (sockets, pid and lock files).
 _FILE_EXTENSIONS = frozenset(
     {
         ".bash",
@@ -117,7 +121,6 @@ _FILE_EXTENSIONS = frozenset(
         ".jsonc",
         ".key",
         ".keystore",
-        ".lock",
         ".log",
         ".lua",
         ".md",
@@ -128,7 +131,6 @@ _FILE_EXTENSIONS = frozenset(
         ".pem",
         ".pfx",
         ".php",
-        ".pid",
         ".pl",
         ".properties",
         ".pub",
@@ -136,7 +138,6 @@ _FILE_EXTENSIONS = frozenset(
         ".rb",
         ".rules",
         ".sh",
-        ".sock",
         ".sql",
         ".sqlite",
         ".sqlite3",
@@ -166,8 +167,6 @@ _FILE_NAMES = frozenset(
         "Vagrantfile",
         "authorized_keys",
         "crontab",
-        "group",
-        "hosts",
         "id_ed25519",
         "id_rsa",
         "known_hosts",
@@ -315,7 +314,7 @@ def check_paths(
                     want(node, path, "-")
                 for path in _devices(desired[node], service):
                     want(node, path, "-")
-                for path, _ in _inside_root_file_binds(desired[node], service):
+                for path in _file_binds(desired[node], service):
                     want(node, path, "-")
                 if isinstance(op, Add):
                     for path in _data_paths(desired[node], service):
@@ -324,12 +323,16 @@ def check_paths(
                         want_key(node, key)
             case Migrate(_, source, target, _, added):
                 for service in added:
+                    for path in _file_binds(desired[target], service):
+                        want(target, path, "-")
                     for path in _outside_root(desired[target], service):
                         want(target, path, "-")
                     for path in _devices(desired[target], service):
                         want(target, path, "-")
                     for path in _data_paths(desired[target], service):
                         want(target, path, "S")
+                        for ancestor in _managed_ancestors(desired[target].dirs, path):
+                            want(target, ancestor, "-")
                     for key in _volume_keys(desired[target], service):
                         want_key(target, key)
                 for path in migrate_source_paths(op, desired, recorded):
@@ -395,15 +398,9 @@ def check_paths(
         }
         for node in results
     }
-    restored_on: dict[str, set[str]] = {}
+    arriving = _arriving(operations, desired, recorded)
     for op in operations:
-        if isinstance(op, Restore) and op.node in desired:
-            dirs = desired[op.node].dirs
-            for _, key in op.entries:
-                if not is_volume(key):
-                    restored_on.setdefault(op.node, set()).add(data_spec(dirs, key))
-    for op in operations:
-        findings.extend(_findings_for(op, desired, recorded, planned, replace_stale, restored_on))
+        findings.extend(_findings_for(op, desired, recorded, planned, replace_stale, arriving))
     needed = space_needed(operations, moves, desired, recorded, results, planned)
     for node, destinations in sorted(needed.items()):
         try:
@@ -473,7 +470,7 @@ def space_needed(
                 target_dirs = desired[target].dirs
                 source_dirs = desired[source].dirs
                 state = recorded.get(source)
-                path_roots: list[tuple[str, str]] = []
+                path_roots: list[tuple[str, str, str]] = []
                 if state is not None:
                     seen_src: set[str] = set()
                     for service in op.removed:
@@ -486,20 +483,31 @@ def space_needed(
                                 continue
                             seen_src.add(src_path)
                             dst_root, _ = key_root_and_rel(target_dirs, dst_key)
-                            path_roots.append((src_path, dst_root))
-                all_paths = [p for p, _ in path_roots]
-                for path, dst_root in path_roots:
+                            into = _linked_empty(planned, target, data_spec(target_dirs, dst_key))
+                            path_roots.append((src_path, dst_root, into))
+                all_paths = [p for p, _, _ in path_roots]
+                for path, dst_root, into in path_roots:
                     if not any(
                         other != path and path.startswith(other + "/") for other in all_paths
                     ):
-                        add(target, dst_root, _size(planned, source, path), label)
+                        add(target, into or dst_root, _size(planned, source, path), label)
                 for key in op.source_data:
                     if is_volume(key):
                         add(target, DOCKER, _size(planned, source, key), label)
             case Restore(service, node, source, entries=entries, size=size):
                 volume = any(is_volume(key) for _, key in entries)
-                if source != node or volume:
-                    dest_root = (
+                into = next(
+                    (
+                        real
+                        for _, key in entries
+                        if (
+                            real := _linked_empty(planned, node, data_spec(desired[node].dirs, key))
+                        )
+                    ),
+                    "",
+                )
+                if source != node or volume or into:
+                    dest_root = into or (
                         DOCKER
                         if volume
                         else key_root_and_rel(desired[node].dirs, entries[0][1])[0]
@@ -524,6 +532,12 @@ def space_needed(
         if src and dst and src.device and dst.device and src.device != dst.device:
             add(move.node, target, src.size, label)
     return needed
+
+
+def _linked_empty(results: Mapping[str, Mapping[str, PathInfo]], node: str, path: str) -> str:
+    """The empty folder ``path`` is a symlink to (data copied there goes into it), or ""."""
+    info = results.get(node, {}).get(path)
+    return info.real_path if info and info.is_symlink and info.kind == "empty" else ""
 
 
 def _size(results: Mapping[str, Mapping[str, PathInfo]], node: str, path: str) -> int | None:
@@ -655,6 +669,16 @@ def _move_findings(
                     move.node,
                     label,
                     f"{target} cannot be inspected (permission denied)",
+                )
+            )
+        elif dst.kind == "empty" and dst.is_symlink:
+            found.append(
+                Finding(
+                    Level.BLOCK,
+                    move.node,
+                    label,
+                    f"{target} is a symlink (→ {dst.link}); remove it first: a move puts the "
+                    "folder itself there",
                 )
             )
         elif dst.has_data and move.kind == DATA:
@@ -823,7 +847,7 @@ def _findings_for(
     recorded: Mapping[str, NodeState | None],
     results: Mapping[str, Mapping[str, PathInfo]],
     replace_stale: bool,
-    restored_on: Mapping[str, set[str]] | None = None,
+    arriving: Mapping[str, set[str]],
 ) -> list[Finding]:
     found: list[Finding] = []
 
@@ -859,49 +883,38 @@ def _findings_for(
                     )
                 )
 
-    def missing_inside_files(node: str, service: str, *, skip_restored: bool = False) -> None:
-        covered = (restored_on or {}).get(node, set()) if skip_restored else set()
-        for path, read_only in _inside_root_file_binds(desired[node], service):
-            if any(path == r or path.startswith(r + "/") for r in covered):
-                continue
+    def missing_files(node: str, service: str) -> None:
+        for path in _file_binds(desired[node], service):
             p = info(node, path)
-            if not p or p.kind not in ("missing", "broken"):
+            if p is None or any(under(path, a) or path == a for a in arriving.get(node, ())):
                 continue
             if p.kind == "broken":
+                message = f"{path} is a broken symlink; fix it before starting {service}"
+            elif p.kind == "missing":
+                message = (
+                    f"{path} does not exist and looks like a file; create it on {node} first "
+                    "(Docker would make a folder in its place), or mkdir it if it is a folder"
+                )
+            elif p.kind == "empty":
                 found.append(
                     Finding(
-                        Level.BLOCK,
+                        Level.WARN,
                         node,
                         service,
-                        f"{path} is a broken symlink; fix it before starting {service}",
+                        f"{path} looks like a file but is an empty folder (Docker makes one for "
+                        "a missing file); replace it if it should be a file",
                     )
                 )
-            elif _looks_like_file(path):
-                found.append(
-                    Finding(
-                        Level.BLOCK,
-                        node,
-                        service,
-                        f"{path} does not exist; create this file on {node} first "
-                        "(Docker would create an empty directory instead)",
-                    )
-                )
-            elif read_only:
-                found.append(
-                    Finding(
-                        Level.BLOCK,
-                        node,
-                        service,
-                        f"{path} does not exist (mounted read-only); create it on {node} first "
-                        "(Docker would create an empty directory instead)",
-                    )
-                )
+                continue
+            else:
+                continue
+            found.append(Finding(Level.BLOCK, node, service, message))
 
     match op:
         case Add(service, node):
             missing_outside(node, service)
             missing_devices(node, service)
-            missing_inside_files(node, service, skip_restored=True)
+            missing_files(node, service)
             for path in _data_paths(desired[node], service):
                 p = info(node, path)
                 if p and p.has_data:
@@ -927,7 +940,7 @@ def _findings_for(
         case Update(service, node):
             missing_outside(node, service)
             missing_devices(node, service)
-            missing_inside_files(node, service)
+            missing_files(node, service)
         case Migrate(_, source, target, removed, added):
             seen_src: set[str] = set()
             seen_dst: set[str] = set()
@@ -936,27 +949,21 @@ def _findings_for(
             for service in added:
                 missing_outside(target, service)
                 missing_devices(target, service)
-            for path in migrate_source_paths(op, desired, recorded):
+                missing_files(target, service)
+            source_paths = migrate_source_paths(op, desired, recorded)
+            for path in source_paths:
                 if path in seen_src:
                     continue
-                linked_anc = next(
-                    (
-                        (anc, anc_info)
-                        for anc in _managed_ancestors(desired[source].dirs, path)
-                        if (anc_info := info(source, anc)) is not None and anc_info.is_symlink
-                    ),
-                    None,
-                )
-                if linked_anc is not None:
+                linked = _linked_ancestor(desired[source].dirs, path, results.get(source, {}))
+                if linked:
                     seen_src.add(path)
-                    anc, anc_info = linked_anc
                     found.append(
                         Finding(
                             Level.BLOCK,
                             source,
                             svc_label,
-                            f"{path} is under symlinked directory {anc} (→ {anc_info.link}); "
-                            "migrating through a symlinked parent directory is not supported",
+                            f"{path} is under symlinked directory {linked}; migrating through a "
+                            "symlinked parent directory is not supported",
                         )
                     )
                     continue
@@ -995,6 +1002,18 @@ def _findings_for(
                                 svc_label,
                                 f"{path} is a symlink to a file (→ {p.link}); migrating a "
                                 "symlinked file is not supported",
+                            )
+                        )
+                    elif any(under(path, other) for other in source_paths):
+                        # Copied with the mount around it, as the link it is.
+                        found.append(
+                            Finding(
+                                Level.BLOCK,
+                                source,
+                                svc_label,
+                                f"{path} is a symlink (→ {p.link}) inside another mount being "
+                                f"migrated, so only the link would be copied; replace it with a "
+                                f"real folder, or mount {p.real_path or p.link} directly",
                             )
                         )
                     elif not p.link.startswith("/"):
@@ -1081,6 +1100,28 @@ def _findings_for(
                 if p is None or path in seen_dst:
                     continue
                 seen_dst.add(path)
+                linked = _linked_ancestor(desired[target].dirs, path, results.get(target, {}))
+                if linked:
+                    found.append(
+                        Finding(
+                            Level.BLOCK,
+                            target,
+                            service,
+                            f"{path} is under symlinked directory {linked}; migrating through a "
+                            "symlinked parent directory is not supported",
+                        )
+                    )
+                    continue
+                if p.is_symlink and p.kind == "empty":
+                    found.append(
+                        Finding(
+                            Level.INFO,
+                            target,
+                            service,
+                            f"{path} is a symlink to {p.real_path} (empty); the data goes there",
+                        )
+                    )
+                    continue
                 if p.kind in ("broken", "other"):
                     found.append(
                         Finding(
@@ -1178,28 +1219,48 @@ def _in_bundle(desired: Desired, path: str) -> bool:
     return rel in desired.files or any(f.startswith(rel + "/") for f in desired.files)
 
 
-def _inside_root_file_binds(desired: Desired, service: str) -> list[tuple[str, bool]]:
-    """Bind mounts inside a managed root (excluding bundle files) that look like files or are
-    read-only: if missing, Docker would create an empty directory in their place."""
-    roots = desired.dirs.root_paths
-    definition = desired.service_config(service)
-    found: list[tuple[str, bool]] = []
-    seen: set[str] = set()
-    for mount in definition.get("volumes") or []:
-        if mount.get("type") != "bind":
-            continue
-        source = str(mount.get("source") or "")
-        if not source or source in seen:
-            continue
-        if not any(PurePosixPath(source).is_relative_to(root) for root in roots):
-            continue
-        if _in_bundle(desired, source):
-            continue
-        read_only = bool(mount.get("read_only"))
-        if _looks_like_file(source) or read_only:
-            seen.add(source)
-            found.append((source, read_only))
+def _file_binds(desired: Desired, service: str) -> list[str]:
+    """Bind mounts inside a managed root (not from the bundle) that look like single files."""
+    return [
+        source
+        for source in _binds(desired, service)
+        if _looks_like_file(source)
+        and any(PurePosixPath(source).is_relative_to(root) for root in desired.dirs.root_paths)
+        and not _in_bundle(desired, source)
+    ]
+
+
+def _arriving(
+    operations: Sequence[Operation],
+    desired: Mapping[str, Desired],
+    recorded: Mapping[str, NodeState | None],
+) -> dict[str, set[str]]:
+    """Node -> the paths migrates and restores put there before anything starts."""
+    found: dict[str, set[str]] = {}
+    for op in operations:
+        match op:
+            case Migrate(_, source, target, removed):
+                state = recorded.get(source)
+                have = state.services if state else {}
+                node, keys = (
+                    target,
+                    [k for s in removed if s in have for k in have[s].data_paths if k in op.data],
+                )
+            case Restore(_, node, entries=entries):
+                keys = [key for _, key in entries if not is_volume(key)]
+            case _:
+                continue
+        found.setdefault(node, set()).update(data_spec(desired[node].dirs, key) for key in keys)
     return found
+
+
+def _linked_ancestor(dirs: Dirs, path: str, probed: Mapping[str, PathInfo]) -> str:
+    """The symlinked folder between the managed root and ``path``, with where it goes, or ""."""
+    for folder in _managed_ancestors(dirs, path):
+        p = probed.get(folder)
+        if p is not None and p.is_symlink:
+            return f"{folder} (→ {p.link})"
+    return ""
 
 
 def _managed_ancestors(dirs: Dirs, path: str) -> list[str]:

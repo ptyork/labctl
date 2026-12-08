@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 
 from labctl.planner import Add, Plan, Restore
 from labctl.restore import Archived, Copy, copies_for, parse_archives, plan_restores, restored_key
@@ -189,3 +190,21 @@ def test_archived_symlink_cannot_be_restored_cross_node_but_works_same_node() ->
     # Same-node restore still works (moves the symlink back on frodo).
     same = plan_restores(adding("frodo", "plex"), {"frodo": plex_frodo}, [link_item])
     assert len(same.operations) == 1 and same.operations[0].source == "frodo"
+
+
+def test_an_older_copy_is_not_restored_unasked_when_the_newest_is_a_symlink() -> None:
+    mounts = [("plex", "/config", "plex")]
+    old = archived("frodo", "plex-1", "plex", mounts, stamp="20260101-120000")
+    new = archived("frodo", "plex-2", "plex", mounts, stamp="20261208-120000")
+    items = [old, replace(new, is_link=True)]
+    plex = {
+        "bilbo": NodeState.of("bilbo", Service("plex", ("plex",), mounts=(("/config", "plex"),)))
+    }
+
+    blocked = plan_restores(adding("bilbo", "plex"), plex, items, ask=lambda *_: old)  # type: ignore[arg-type, return-value]
+    assert blocked.operations == () and "holds only a symlink" in blocked.errors[0]
+
+    chosen = plan_restores(adding("bilbo", "plex"), plex, items, restore=["plex@20260101-120000"])
+    assert [op.stamp for op in chosen.operations] == ["20260101-120000"] and not chosen.errors
+    fresh = plan_restores(adding("bilbo", "plex"), plex, items, fresh=["plex"])
+    assert fresh.operations == () and not fresh.errors

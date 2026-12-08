@@ -1284,3 +1284,43 @@ def test_migrate_symlinked_mount_copies_real_target_and_archives_link_with_sidec
     archived_prefix = f"move {APPDATA}/plexms {APPDATA}/.labctl/archive/plexms-"
     assert any(c.startswith(archived_prefix) for c in src_node.calls)
     assert any(sc.get("symlink") == "/mnt/nvme/plexms" for sc in src_node.sidecars.values())
+
+
+@pytest.mark.parametrize("fail", ["", "up -d"])
+def test_migrate_into_a_symlink_to_an_empty_folder_fills_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail: str
+) -> None:
+    """The link stays and nothing is staged; a rollback empties the folder again."""
+    from labctl import apply as apply_mod
+    from labctl.remote import Remote
+    from labctl.transfer import TransferResult
+
+    source, target = FakeNode(), FakeNode(fail)
+    source.remote = Remote("frodo")  # type: ignore[attr-defined]
+    target.remote = Remote("cirdan")  # type: ignore[attr-defined]
+    target.volumes = {"/ssd/plex": False}  # empty
+    sent: list[tuple[object, ...]] = []
+
+    def transfer(*args: Any, **kwargs: Any) -> TransferResult:
+        sent.append((args[1], args[4], args[5]))
+        return TransferResult(1, "direct-tar", sha256="a" * 64)
+
+    monkeypatch.setattr(apply_mod, "transfer_data", transfer)
+    plex = Service("plex", ("plex",), mounts=(("/config", "plex"),), stack=OLD.name)
+    works = [
+        work(tmp_path, node="frodo", archive=("plex",), old_services=(plex,)),
+        work(tmp_path, node="cirdan", archive=()),
+    ]
+    executor = Executor(
+        lambda _: None, wait=5, symlinks={("cirdan", f"{APPDATA}/plex"): "/ssd/plex"}
+    )
+    plan = Plan(operations=(Migrate(("plex",), "frodo", "cirdan", ("plex",), ("plex",)),))
+    nodes = {"frodo": source, "cirdan": target}
+    if fail:
+        with pytest.raises(ApplyError):
+            executor.run(nodes, works, plan)  # type: ignore[arg-type]
+    else:
+        executor.run(nodes, works, plan)  # type: ignore[arg-type]
+    assert sent == [(f"{APPDATA}/plex", "/ssd/plex", "")]
+    assert not any(call.startswith("move") for call in target.calls)
+    assert any(call.startswith("helper /ssd/plex") for call in target.calls) is bool(fail)

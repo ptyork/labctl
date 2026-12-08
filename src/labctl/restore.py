@@ -327,6 +327,14 @@ def plan_restores(
                 stamps = ", ".join(copy.stamp for copy in copies)
                 errors.append(f"--restore {op.service}@{picked}: copies: {stamps}")
                 continue
+        elif newer_link := next((c for c in blocked_links if c.stamp > copies[0].stamp), None):
+            # Never an older copy unasked: the newest data is where the link goes.
+            errors.append(
+                f"{name}: the newest archive, {newer_link.source}'s {newer_link.stamp}, holds only "
+                f"a symlink (not the data); --restore {op.service}@{copies[0].stamp} restores the "
+                f"older copy, --fresh {op.service} starts it empty"
+            )
+            continue
         elif ask is not None and not explicit:
             copy = ask(op.service, op.node, copies)
         else:
