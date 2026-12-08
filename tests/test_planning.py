@@ -126,6 +126,24 @@ def test_the_plan_as_shown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     ]
 
 
+def test_plan_shows_down_stack_when_nothing_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shown = Console(record=True, width=100, highlight=False)
+    monkeypatch.setattr(render, "console", shown)
+    found = collected(tmp_path, ("plex", "sonarr"), ("plex", "sonarr"))
+    planned = make_planned(found, OPTIONS)
+    assert planned.works == ()
+    render.render_plan(found, planned, False)
+    assert shown.export_text().splitlines() == [
+        "",
+        "Stacks",
+        "  - cirdan/homelab-cirdan (down: no containers; 2 services missing)",
+        "",
+        "no service changes, 2 unchanged",
+    ]
+
+
 def test_same_as_notices_new_blockers_and_findings_but_ignores_size_drift(tmp_path: Path) -> None:
     from dataclasses import replace
 

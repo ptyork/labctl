@@ -275,6 +275,8 @@ class StackRun:
     stay_down: tuple[str, ...] = ()  # its services left stopped, when it comes up
     # Its stopped services: (service, whether it starts, why).
     stopped: tuple[tuple[str, bool, str], ...] = field(default=(), compare=False)
+    # Recorded services in this stack with no container on the node.
+    missing: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -583,10 +585,17 @@ def analyse(
                 start, why = False, "down"
             stay_down: list[str] = []
             stopped_services: list[tuple[str, bool, str]] = []
-            for s in names if start else ():
+            missing_services: list[str] = []
+            for s in names:
                 key = service_key(stack, s)
                 prior = previous.get((node, key))
-                if prior is None or prior.container is None or prior.container.up:
+                if prior is None:
+                    continue
+                if prior.container is None:
+                    if not prior.where:
+                        missing_services.append(s)
+                    continue
+                if not start or prior.container.up:
                     continue
                 stopped = prior.container
                 policy = str(want.service_config(key).get("restart") or "no")
@@ -608,6 +617,7 @@ def analyse(
                     len(mine),
                     tuple(stay_down),
                     tuple(stopped_services),
+                    tuple(missing_services),
                 )
             )
             if start and node in work:

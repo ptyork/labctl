@@ -66,7 +66,8 @@ def render_plan(collected: Collected, planned: Planned, verbose: bool) -> None:
     render_problems(plan.problems, planned.placeholders, planned.lab_problems)
     render_drift(collected)
     files_changed = render_files(collected, scope, verbose)
-    render_stacks(plan, collected, runtime, planned.work_nodes, planned.probes, verbose)
+    applied_nodes = {work.node for work in planned.works or () if not work.record_only}
+    render_stacks(plan, collected, runtime, applied_nodes, planned.probes, verbose)
     render_moves(plan, planned.probes, verbose)
     render_gone(collected)
     for note in restores.notes:
@@ -336,7 +337,8 @@ def render_stacks(
         if not collected.scope.in_scope(node):
             continue
         recorded = collected.recorded.get(node)
-        for change in network_changes(recorded, bundle.state, secrets) if node in work else ():
+        changing = node in work
+        for change in network_changes(recorded, bundle.state, secrets) if changing else ():
             run = runs.get((node, change.stack))
             what = escape("; ".join(change.lines))
             if run is not None and not run.start:  # compose only recreates it on `up`
@@ -347,11 +349,30 @@ def render_stacks(
                 restart = f"; {', '.join(restarting)} restart" if restarting else ""
                 line = f"recreated ({what}{escape(restart)})"
             add(node, change.stack, f"* network: {escape(change.name)} {line}")
-        for name in bundle.state.stacks if node in work else ():
+        for name in bundle.state.stacks:
             run = runs.get((node, name))
-            for service, starts, why in run.stopped if run else ():
-                label = "starts:  " if starts else "stays down: "
-                add(node, name, f"* {label}{service} ({escape(why)})")
+            if run is None:
+                continue
+            stack_changes = changing and bool(entries.get((node, name)))
+            if changing:
+                for service, starts, why in run.stopped:
+                    label = "starts:  " if starts else "stays down: "
+                    add(node, name, f"* {label}{service} ({escape(why)})")
+                if run.start:
+                    for service in run.missing:
+                        if stack_changes:
+                            add(node, name, f"* starts:  {service} (missing container)")
+                        else:
+                            add(node, name, f"* [yellow]missing[/]: {service} (no container)")
+            elif run.start:
+                for service, _, why in run.stopped:
+                    status = why.split("; ", 1)[0]
+                    add(node, name, f"* [yellow]down[/]:    {service} ({escape(status)})")
+                for service in run.missing:
+                    add(node, name, f"* [yellow]missing[/]: {service} (no container)")
+            elif run.containers and run.missing:
+                for service in run.missing:
+                    add(node, name, f"* [yellow]missing[/]: {service} (no container)")
 
     lines: list[str] = []
     for node, bundle in sorted(collected.desired.items()):
@@ -360,6 +381,7 @@ def render_stacks(
         wanted = set(bundle.state.stacks)
         recorded = collected.recorded.get(node)
         had = set(recorded.stacks) if recorded else wanted
+        changing = node in work
         for name in sorted(wanted | had):
             run = runs.get((node, name))
             if name in wanted - had:
@@ -368,8 +390,21 @@ def render_stacks(
                 how = " ([red]remove[/])"
             else:
                 how = ""
-            if run is not None and not run.start and node in work:
-                how += " (stays down: not running)"
+            if run is not None and not run.start:
+                if changing:
+                    how += " (stays down: not running)"
+                elif not run.containers and run.missing:
+                    how += (
+                        f" ([yellow]down[/]: no containers; "
+                        f"{plural(len(run.missing), 'service')} missing)"
+                    )
+                elif run.missing:
+                    how += (
+                        f" ([yellow]down[/]: not running; "
+                        f"{plural(len(run.missing), 'service')} missing)"
+                    )
+                else:
+                    how += " ([yellow]down[/]: not running)"
             body = entries.get((node, name), [])
             if how or body:
                 lines.append(f"  - {node}/{escape(name)}{how}")

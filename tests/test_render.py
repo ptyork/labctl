@@ -73,6 +73,88 @@ def test_stacks_list_what_changes_under_the_stack_it_ends_up_in(shown: Console) 
     )
 
 
+def test_stacks_show_down_stacks_and_missing_services_with_no_changes(shown: Console) -> None:
+    from labctl.runtime import Runtime, StackRun
+
+    state = NodeState.of(
+        "samwise",
+        Service("plex", stack="gone"),
+        Service("sonarr", stack="gone"),
+        Service("dozzle", stack="stopped"),
+        Service("radarr", stack="partial"),
+        Service("bazarr", stack="partial"),
+        Service("prowlarr", stack="partial"),
+        Service("ok", stack="healthy"),
+        stacks=[
+            Stack("gone", ("gone.yml",)),
+            Stack("stopped", ("stopped.yml",)),
+            Stack("partial", ("partial.yml",)),
+            Stack("healthy", ("healthy.yml",)),
+        ],
+    )
+    view = NodeView(Desired("samwise", Path(), ENV, {}, state, {}), state)
+    collected = Collected({"samwise": view}, Scope.build({"samwise"}, ["samwise"]))
+    runtime = Runtime(
+        stacks=(
+            StackRun("samwise", "gone", False, "down", 0, 0, missing=("plex", "sonarr")),
+            StackRun("samwise", "stopped", False, "down", 0, 1),
+            StackRun(
+                "samwise",
+                "partial",
+                True,
+                "up",
+                1,
+                2,
+                stopped=(("bazarr", False, "exited with 1; restart: unless-stopped"),),
+                missing=("prowlarr",),
+            ),
+            StackRun("samwise", "healthy", True, "up", 1, 1),
+        )
+    )
+    render.render_stacks(Plan(), collected, runtime, set(), {}, verbose=False)
+    assert shown.export_text() == (
+        "\nStacks\n"
+        "  - samwise/gone (down: no containers; 2 services missing)\n"
+        "  - samwise/partial\n"
+        "    * down:    bazarr (exited with 1)\n"
+        "    * missing: prowlarr (no container)\n"
+        "  - samwise/stopped (down: not running)\n"
+    )
+
+
+def test_stacks_distinguish_recreated_vs_untouched_missing_service_on_changing_node(
+    shown: Console,
+) -> None:
+    from labctl.runtime import Runtime, StackRun
+
+    state = NodeState.of(
+        "cirdan",
+        Service("plex", stack="media"),
+        Service("sonarr", stack="media"),
+        Service("dozzle", stack="tools"),
+        Service("portainer", stack="tools"),
+        stacks=[Stack("media", ("media.yml",)), Stack("tools", ("tools.yml",))],
+    )
+    view = NodeView(Desired("cirdan", Path(), ENV, {}, state, {}), state)
+    collected = Collected({"cirdan": view}, Scope.build({"cirdan"}, ["cirdan"]))
+    plan = Plan(operations=(Update("media/plex", "cirdan"),))
+    runtime = Runtime(
+        stacks=(
+            StackRun("cirdan", "media", True, "up", 1, 1, missing=("sonarr",)),
+            StackRun("cirdan", "tools", True, "up", 1, 1, missing=("portainer",)),
+        )
+    )
+    render.render_stacks(plan, collected, runtime, {"cirdan"}, {}, verbose=False)
+    assert shown.export_text() == (
+        "\nStacks\n"
+        "  - cirdan/media\n"
+        "    * update:  plex\n"
+        "    * starts:  sonarr (missing container)\n"
+        "  - cirdan/tools\n"
+        "    * missing: portainer (no container)\n"
+    )
+
+
 def test_a_migrate_with_a_node_not_named_says_what_to_do(shown: Console) -> None:
     plex = Migrate(("plexms",), "bilbo", "cirdan", ("plex",), ("plex",))
     render.render_problems((NotNamed(plex, "bilbo"),), {})

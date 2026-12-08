@@ -466,3 +466,31 @@ def test_duplicate_service_names_across_stacks_defer_independently() -> None:
     node_rt = runtime.for_node("cirdan")
     assert node_rt.held_in("stack1") == frozenset()
     assert node_rt.held_in("stack2") == frozenset({"postgres"})
+
+
+def test_stack_run_tracks_missing_recorded_services() -> None:
+    want = {
+        "samwise": desired(
+            "samwise",
+            {
+                "media": {"plex": {}, "sonarr": {}, "newapp": {}},
+                "tools": {"dozzle": {}, "backup": {}},
+            },
+        )
+    }
+    have = {
+        "samwise": recorded(
+            "samwise",
+            {"media": ["plex", "sonarr"], "tools": ["dozzle", "backup"]},
+        )
+    }
+    # media is up (plex running) but sonarr's container is gone; newapp is brand new (not missing).
+    # tools has no containers at all: both recorded services are missing.
+    containers = {"samwise": (ours("media", service="plex"),)}
+    runtime = run(want, have, containers, work=set())
+    by_stack = {s.stack: s for s in runtime.stacks}
+    assert by_stack["media"].start is True
+    assert by_stack["media"].missing == ("sonarr",)
+    assert by_stack["tools"].start is False
+    assert by_stack["tools"].containers == 0
+    assert by_stack["tools"].missing == ("backup", "dozzle")
