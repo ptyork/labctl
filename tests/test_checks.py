@@ -112,7 +112,12 @@ def test_migrate_blocks_on_missing_outside_paths(fake_probe: FakeProbe) -> None:
     assert messages(findings) == [
         (Level.BLOCK, "cirdan", f"/mnt/media/TV {nothing_creates}directory)"),
         (Level.BLOCK, "cirdan", f"/var/run/docker.sock {nothing_creates}directory)"),
-        (Level.WARN, "frodo", f"{ROOT_A}/plexms is missing on the source: nothing to copy"),
+        (
+            Level.BLOCK,
+            "frodo",
+            f"{ROOT_A}/plexms is missing on frodo (unmounted disk?); create it on frodo if it "
+            "should start empty, or pass --no-migrate plex",
+        ),
     ]
 
 
@@ -448,7 +453,7 @@ def test_known_probes_skips_du_when_kind_matches_and_detects_disappearance(
     fake_probe["frodo"].pop(src_path)
     findings3, third = check_paths([PLEX_MOVE], DESIRED, RECORDED, known_probes=first)
     assert third["frodo"][src_path].kind == "missing"
-    assert any("is missing on the source" in f.message for f in findings3)
+    assert any(f.level is Level.BLOCK and "is missing on frodo" in f.message for f in findings3)
 
 
 def test_missing_devices_block_and_present_devices_pass(fake_probe: FakeProbe) -> None:
@@ -530,3 +535,172 @@ def test_bundle_files_under_deploy_dir_do_not_block_missing_outside(fake_probe: 
     assert len(findings) == 1
     assert findings[0].level is Level.BLOCK
     assert "/srv/docker/not-in-bundle.conf" in findings[0].message
+
+
+def test_probe_script_measures_real_target_of_symlinked_dir(tmp_path: Path) -> None:
+    real_dir = tmp_path / "nvme" / "plex"
+    real_dir.mkdir(parents=True)
+    (real_dir / "db.bin").write_bytes(b"x" * 10000)
+    appdata = tmp_path / "appdata"
+    appdata.mkdir()
+    link = appdata / "plex"
+    link.symlink_to(real_dir)
+
+    local = Remote("local", local=True)
+    parsed = parse_probe(local.run_script(checks._PROBE, f"S:{link}"))
+    info = parsed[str(link)]
+    assert info.kind == "dir"
+    assert info.is_symlink
+    assert info.link == str(real_dir)
+    assert info.real_path == str(real_dir.resolve())
+    assert info.size is not None and info.size >= 10000
+
+
+def test_symlinked_mount_checks_warn_on_abs_dir_and_block_unsupported(
+    fake_probe: FakeProbe,
+) -> None:
+    fake_probe["cirdan"].update(OUTSIDE_OK)
+
+    # 1. Absolute symlink to a directory -> WARN with target, size, and archive note.
+    fake_probe["frodo"][f"{ROOT_A}/plexms"] = PathInfo(
+        "dir", 4096, WHEN, link="/mnt/nvme/plexms", real_path="/mnt/nvme/plexms"
+    )
+    findings, _ = check_paths([PLEX_MOVE], DESIRED, RECORDED)
+    assert len(findings) == 1
+    assert findings[0].level is Level.WARN
+    assert "/mnt/nvme/plexms" in findings[0].message
+    assert "archives only the symlink" in findings[0].message
+    assert "archive prune never deletes it" in findings[0].message
+
+    # 2. Empty source directory still warns (not blocked).
+    fake_probe["frodo"][f"{ROOT_A}/plexms"] = PathInfo("empty")
+    findings, _ = check_paths([PLEX_MOVE], DESIRED, RECORDED)
+    assert messages(findings) == [
+        (Level.WARN, "frodo", f"{ROOT_A}/plexms is empty on the source: nothing to copy")
+    ]
+
+    # 3. Symlink to a file -> BLOCK.
+    fake_probe["frodo"][f"{ROOT_A}/plexms"] = PathInfo(
+        "file", 10, link="/mnt/nvme/acme.json", real_path="/mnt/nvme/acme.json"
+    )
+    findings, _ = check_paths([PLEX_MOVE], DESIRED, RECORDED)
+    assert len(findings) == 1 and findings[0].level is Level.BLOCK
+    assert "symlink to a file" in findings[0].message
+
+    # 4. Relative symlink -> BLOCK.
+    fake_probe["frodo"][f"{ROOT_A}/plexms"] = PathInfo(
+        "dir", 4096, link="../other/plexms", real_path="/home/paul/docker/other/plexms"
+    )
+    findings, _ = check_paths([PLEX_MOVE], DESIRED, RECORDED)
+    assert len(findings) == 1 and findings[0].level is Level.BLOCK
+    assert "relative symlink" in findings[0].message
+
+    # 5. Broken symlink -> BLOCK.
+    fake_probe["frodo"][f"{ROOT_A}/plexms"] = PathInfo("broken", link="/mnt/gone/plexms")
+    findings, _ = check_paths([PLEX_MOVE], DESIRED, RECORDED)
+    assert len(findings) == 1 and findings[0].level is Level.BLOCK
+    assert "broken symlink" in findings[0].message
+
+
+def test_symlinked_parent_dir_blocks_migrate_and_relative_symlink_blocks_rename(
+    fake_probe: FakeProbe,
+) -> None:
+    cfg_a = {
+        "services": {
+            "plex": {
+                "volumes": [{"type": "bind", "source": f"{ROOT_A}/media/plex", "target": "/cfg"}]
+            }
+        }
+    }
+    cfg_b = {
+        "services": {
+            "plex": {
+                "volumes": [{"type": "bind", "source": f"{ROOT_B}/media/plex", "target": "/cfg"}]
+            }
+        }
+    }
+    want = {
+        "frodo": Desired(
+            "frodo",
+            Path("/u"),
+            CompiledEnv(values={"DEPLOY_DIR": "/x", "APPDATA_DIR": ROOT_A}),
+            {"": cfg_a},
+            reduce_config("frodo", cfg_a, ROOT_A),
+            {},
+        ),
+        "cirdan": Desired(
+            "cirdan",
+            Path("/u"),
+            CompiledEnv(values={"DEPLOY_DIR": "/x", "APPDATA_DIR": ROOT_B}),
+            {"": cfg_b},
+            reduce_config("cirdan", cfg_b, ROOT_B),
+            {},
+        ),
+    }
+    have: dict[str, NodeState | None] = {
+        "frodo": want["frodo"].state,
+        "cirdan": NodeState.of("cirdan"),
+    }
+    move = Migrate(("media/plex",), "frodo", "cirdan", ("plex",), ("plex",))
+    fake_probe["frodo"][f"{ROOT_A}/media"] = PathInfo("dir", link="/mnt/nvme/media")
+    fake_probe["frodo"][f"{ROOT_A}/media/plex"] = PathInfo("dir", 100)
+    findings, _ = check_paths([move], want, have)
+    assert len(findings) == 1 and findings[0].level is Level.BLOCK
+    assert "symlinked parent directory" in findings[0].message
+
+    # Relative symlink on a DATA rename -> BLOCK.
+    rename = Move("cirdan", DATA, "plexms", "plex", f"{ROOT_B}/plexms", f"{ROOT_B}/plex", ("plex",))
+    fake_probe["cirdan"][f"{ROOT_B}/plexms"] = PathInfo("dir", 10, link="../elsewhere/plexms")
+    findings, _ = check_paths([], DESIRED, RECORDED, moves=[rename])
+    assert len(findings) == 1 and findings[0].level is Level.BLOCK
+    assert "relative symlink" in findings[0].message
+
+
+def test_missing_file_mounts_inside_managed_root_block_on_add_and_update(
+    fake_probe: FakeProbe,
+) -> None:
+    cfg = {
+        "services": {
+            "traefik": {
+                "volumes": [
+                    {"type": "bind", "source": f"{ROOT_B}/traefik/acme.json", "target": "/acme"},
+                    {"type": "bind", "source": f"{ROOT_B}/traefik/Caddyfile", "target": "/c"},
+                    {"type": "bind", "source": f"{ROOT_B}/sites/example.com", "target": "/site"},
+                    {
+                        "type": "bind",
+                        "source": f"{ROOT_B}/traefik/custom-ro",
+                        "target": "/ro",
+                        "read_only": True,
+                    },
+                ]
+            }
+        }
+    }
+    want = {
+        "cirdan": Desired(
+            "cirdan",
+            Path("/u"),
+            CompiledEnv(values={"DEPLOY_DIR": "/x", "APPDATA_DIR": ROOT_B}),
+            {"": cfg},
+            reduce_config("cirdan", cfg, ROOT_B),
+            {},
+        )
+    }
+
+    # On Update: known file types + read-only mount block, while sites/example.com does NOT block.
+    findings, _ = check_paths([Update("traefik", "cirdan")], want, {"cirdan": want["cirdan"].state})
+    blocked = [f.message for f in findings if f.level is Level.BLOCK]
+    assert len(blocked) == 3
+    assert any("acme.json does not exist; create this file" in m for m in blocked)
+    assert any("Caddyfile does not exist; create this file" in m for m in blocked)
+    assert any("custom-ro does not exist (mounted read-only)" in m for m in blocked)
+    assert not any("example.com" in m for m in blocked)
+
+    # On Add + Restore covering traefik/: restored paths do not block.
+    restore = Restore(
+        "traefik", "cirdan", "frodo", "20261208-120000", ROOT_A, (("traefik-20261208", "traefik"),)
+    )
+    findings, _ = check_paths(
+        [Add("traefik", "cirdan"), restore], want, {"cirdan": NodeState.of("cirdan")}
+    )
+    assert not any(f.level is Level.BLOCK for f in findings)

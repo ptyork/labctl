@@ -155,3 +155,37 @@ def test_in_a_terminal_the_answer_decides() -> None:
 def test_a_stateless_service_has_nothing_to_restore() -> None:
     state = NodeState.of("bilbo", Service("dozzle"))
     assert plan_restores(adding("bilbo", "dozzle"), {"bilbo": state}, [FRODO_DB]).operations == ()
+
+
+def test_archived_symlink_cannot_be_restored_cross_node_but_works_same_node() -> None:
+    from labctl.restore import parse_archives
+
+    sidecar = (
+        '{"version":1,"node":"frodo","stamp":"20261208-120000","reason":"migrated",'
+        '"key":"plex","symlink":"/mnt/nvme/plex",'
+        '"mounts":[{"service":"plex","stack":"","target":"/config","key":"plex"}]}'
+    )
+    (link_item,) = parse_archives("frodo", ROOT, f"plex-20261208-120000\t15\t1\t{sidecar}\n")
+    assert link_item.is_link is True
+
+    plex_bilbo = NodeState.of("bilbo", Service("plex", ("plex",), mounts=(("/config", "plex"),)))
+    plex_frodo = NodeState.of("frodo", Service("plex", ("plex",), mounts=(("/config", "plex"),)))
+
+    # Cross-node auto-restore skips it with an explanatory note.
+    auto = plan_restores(adding("bilbo", "plex"), {"bilbo": plex_bilbo}, [link_item])
+    assert auto.operations == ()
+    assert any("holds only a symlink" in n for n in auto.notes)
+
+    # Cross-node explicit --restore errors clearly.
+    explicit = plan_restores(
+        adding("bilbo", "plex"),
+        {"bilbo": plex_bilbo},
+        [link_item],
+        restore=["plex@20261208-120000"],
+    )
+    assert explicit.operations == ()
+    assert any("holds only a symlink" in e for e in explicit.errors)
+
+    # Same-node restore still works (moves the symlink back on frodo).
+    same = plan_restores(adding("frodo", "plex"), {"frodo": plex_frodo}, [link_item])
+    assert len(same.operations) == 1 and same.operations[0].source == "frodo"

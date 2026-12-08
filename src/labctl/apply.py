@@ -386,6 +386,8 @@ class Executor:
     rolled_back: bool = False
     # Probed sizes (node, data key) -> bytes, used for live progress ETA and pre-copy threshold.
     sizes: Mapping[tuple[str, str], int] = field(default_factory=dict)
+    # Probed symlinked mounts (node, full host path) -> resolved target path.
+    symlinks: Mapping[tuple[str, str], str] = field(default_factory=dict)
     # Also re-hash every file on disk on both nodes after transfer (slower; stream hash is default).
     verify_files: bool = False
     # Runtime downtime tracking for migrated services (stop on source -> running on target).
@@ -613,6 +615,11 @@ class Executor:
     def _size_of(self, node: str, root: str | Dirs, key: str) -> int | None:
         return self.sizes.get((node, data_spec(root, key)), self.sizes.get((node, key)))
 
+    def _symlink_of(self, node: str, root: str | Dirs, key: str) -> str:
+        if is_volume(key):
+            return ""
+        return self.symlinks.get((node, data_spec(root, key)), "")
+
     @staticmethod
     def _short_services(services: Sequence[str]) -> str:
         short = [service_name(s) for s in services]
@@ -712,9 +719,20 @@ class Executor:
         to_target = {old: new for new, old in op.renamed}
         pairs = [(key, to_target.get(key, key)) for key in archived_keys(op.source_data)]
         # Directory to directory: grouped by (src_root, dst_root) so each stays on its own root.
-        # A volume on either side: one stream each.
-        dir_pairs = [(k, new) for k, new in pairs if not is_volume(k) and not is_volume(new)]
-        streams = [(k, new) for k, new in pairs if is_volume(k) or is_volume(new)]
+        # A volume on either side, or a symlinked source mount (resolved to its real directory so
+        # the target gets a real folder): streamed individually.
+        dir_pairs = [
+            (k, new)
+            for k, new in pairs
+            if not is_volume(k)
+            and not is_volume(new)
+            and not self._symlink_of(op.source, src_dirs, k)
+        ]
+        streams = [
+            (k, new)
+            for k, new in pairs
+            if is_volume(k) or is_volume(new) or bool(self._symlink_of(op.source, src_dirs, k))
+        ]
         label = f"{self._short_services(op.added)} ({op.source} → {op.target})"
         section = f"migrate {label}"
 
@@ -880,12 +898,114 @@ class Executor:
                         ]
                         copied_batches.add((src_root, dst_root))
 
+        copied_streams: set[tuple[str, str]] = set()
+        if not batches and len(streams) == 1:
+            s_key, d_key = streams[0]
+            real_src = self._symlink_of(op.source, src_dirs, s_key)
+            if real_src and not is_volume(d_key):
+                precopy_size = self._size_of(op.source, src_dirs, s_key) or 0
+                if precopy_size >= PRECOPY_THRESHOLD:
+                    d_root, d_rel = key_root_and_rel(dst_dirs, d_key)
+                    name = archive_name(s_key)
+                    sig = hashlib.sha256(real_src.encode()).hexdigest()[:12]
+                    sync_staging = f".labctl/incoming/sync-{op.source}-{sig}"
+                    sync_dest = f"{sync_staging}/{name}"
+                    with open_direct_rsync(
+                        source.remote, real_src, (), target.remote, d_root, sync_dest
+                    ) as rsync_ch:
+                        if rsync_ch is not None:
+                            stagings_used.append((d_root, sync_staging))
+                            if running_stacks:
+                                target.log(f"pre-copy {label}")
+                                t0 = rsync_ch.source_epoch()
+                                with self.steps.step(section, "pre-copy") as step:
+                                    started = time.monotonic()
+                                    pre = rsync_ch.sync(
+                                        whole_file=True,
+                                        bytes_total=precopy_size or None,
+                                        on_progress=self._rsync_progress(step, started, "direct"),
+                                    )
+                                    step.result = self._sync_summary(pre)
+                                self._stop_migrating(
+                                    source, src, running_stacks, undo, section=section, op=op
+                                )
+                                stopped = True
+                                undo.append(
+                                    (
+                                        f"archive the partial copy on {op.target}",
+                                        partial(
+                                            self._archive_if_there,
+                                            target,
+                                            d_root,
+                                            sync_staging,
+                                            "incoming-failed",
+                                        ),
+                                    )
+                                )
+                                target.log(f"final sync {label}")
+                                with self.steps.step(section, "final sync") as step:
+                                    started = time.monotonic()
+                                    delta = rsync_ch.sync(
+                                        delete=True,
+                                        checksum_since=max(t0 - 2, 0),
+                                        on_progress=self._rsync_progress(
+                                            step, started, "direct delta"
+                                        ),
+                                    )
+                                    if self.verify_files:
+                                        step.update("verifying files")
+                                        self._verify_files_match(
+                                            f"migrate {label}: {key_label(s_key)}",
+                                            op.target,
+                                            lambda rs=real_src: source.sums(rs),  # type: ignore[misc]
+                                            lambda d=f"{d_root}/{sync_dest}": target.sums(d),  # type: ignore[misc]
+                                        )
+                                    step.result = self._sync_summary(delta, delta=True)
+                            else:
+                                stopped = True
+                                target.log(f"sync {label}")
+                                undo.append(
+                                    (
+                                        f"archive the partial copy on {op.target}",
+                                        partial(
+                                            self._archive_if_there,
+                                            target,
+                                            d_root,
+                                            sync_staging,
+                                            "incoming-failed",
+                                        ),
+                                    )
+                                )
+                                with self.steps.step(section, "sync") as step:
+                                    started = time.monotonic()
+                                    res = rsync_ch.sync(
+                                        delete=True,
+                                        whole_file=True,
+                                        bytes_total=precopy_size or None,
+                                        on_progress=self._rsync_progress(step, started, "direct"),
+                                    )
+                                    if self.verify_files:
+                                        step.update("verifying files")
+                                        self._verify_files_match(
+                                            f"migrate {label}: {key_label(s_key)}",
+                                            op.target,
+                                            lambda rs=real_src: source.sums(rs),  # type: ignore[misc]
+                                            lambda d=f"{d_root}/{sync_dest}": target.sums(d),  # type: ignore[misc]
+                                        )
+                                    step.result = self._sync_summary(res)
+                            staged.append((d_root, sync_staging, name, d_rel, d_key))
+                            copied_streams.add((s_key, d_key))
+
         if not stopped:
             self._stop_migrating(source, src, running_stacks, undo, section=section, op=op)
             target.log(f"copy {label}")
             for d_root in dict.fromkeys(
                 [dr for (_, dr) in batches if (_, dr) not in copied_batches]
-                + [key_root_and_rel(dst_dirs, nk)[0] for _, nk in streams if not is_volume(nk)]
+                + [
+                    key_root_and_rel(dst_dirs, nk)[0]
+                    for k, nk in streams
+                    if (k, nk) not in copied_streams and not is_volume(nk)
+                ]
             ):
                 stagings_used.append((d_root, default_staging))
                 undo.append(
@@ -933,7 +1053,9 @@ class Executor:
             ]
 
         for key, new_key in streams:
-            spec = mount_spec(src_dirs, key)
+            if (key, new_key) in copied_streams:
+                continue
+            spec = self._symlink_of(op.source, src_dirs, key) or mount_spec(src_dirs, key)
             if not self._data_there(source, src_dirs, key):
                 self.steps.info(
                     section,
@@ -1220,6 +1342,7 @@ class Executor:
         reason: str,
         services: Mapping[str, Service],
         labels: Mapping[str, str] | None = None,
+        symlink: str = "",
     ) -> None:
         """Describe an archive entry next to it: what it held and where, for restoring it."""
         mounts = [
@@ -1239,6 +1362,8 @@ class Executor:
         }
         if labels:
             data["labels"] = dict(labels)
+        if symlink:
+            data["symlink"] = symlink
         entry = f"{ARCHIVE_DIR}/{archive_name(key)}-{self.stamp}{SIDECAR}"
         node.helper(root, 'printf "%s\\n" "$2" > "/x/$1"', entry, json.dumps(data, sort_keys=True))
 
@@ -1505,7 +1630,14 @@ class Executor:
             undo.append(
                 (f"unarchive {key} on {work.node}", partial(self._unarchive, node, new, back))
             )
-            self._sidecar(node, root, key, reason, work.old_services)
+            self._sidecar(
+                node,
+                root,
+                key,
+                reason,
+                work.old_services,
+                symlink=self._symlink_of(work.node, dirs, key),
+            )
             archived.append(f"{key}/")
         home = work.desired.dirs.deploy_dir
         if work.discard:

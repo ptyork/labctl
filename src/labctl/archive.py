@@ -47,7 +47,10 @@ while read -r kind path; do
     if [ -f "$path{SIDECAR}" ]; then tr -d '\\n' < "$path{SIDECAR}"; fi
     echo
   else
-    case "$path" in *{SIDECAR}) if [ -e "${{path%{SIDECAR}}}" ]; then continue; fi ;; esac
+    case "$path" in *{SIDECAR})
+      target="${{path%{SIDECAR}}}"
+      if [ -e "$target" ] || [ -L "$target" ]; then continue; fi ;;
+    esac
     printf 'orphan\\t%s\\n' "$path"
   fi
 done

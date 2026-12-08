@@ -169,6 +169,12 @@ def roll_out(
                     for path, info in by_path.items()
                     if info.size is not None
                 }
+                symlinks = {
+                    (node, path): info.real_path or info.link
+                    for node, by_path in computed.probes.items()
+                    for path, info in by_path.items()
+                    if info.is_symlink and (info.real_path or info.link)
+                }
                 executor = Executor(
                     say,
                     wait,
@@ -177,6 +183,7 @@ def roll_out(
                     commit_with=lambda: commit_applied(repo, tree, base, message, say),
                     progress=progress,
                     sizes=sizes,
+                    symlinks=symlinks,
                     verify_files=verify_files,
                 )
                 say("")

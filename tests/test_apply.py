@@ -1223,3 +1223,64 @@ def test_unchanged_running_stack_is_skipped_on_node_up(tmp_path: Path) -> None:
     run(node, job)
     assert f"compose {HOME} homelab-test up -d --remove-orphans" in node.calls
     assert f"compose {HOME} homelab-cirdan up -d --remove-orphans" not in node.calls
+
+
+def test_migrate_symlinked_mount_copies_real_target_and_archives_link_with_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from labctl import apply as apply_mod
+    from labctl.remote import Remote
+    from labctl.transfer import TransferResult
+
+    src_node = FakeNode()
+    dst_node = FakeNode()
+    src_node.remote = Remote("frodo")  # type: ignore[attr-defined]
+    dst_node.remote = Remote("cirdan")  # type: ignore[attr-defined]
+    transferred: list[tuple[str, tuple[str, ...], str, str]] = []
+
+    def fake_transfer(
+        source: Any,
+        src_spec: str,
+        src_paths: Any,
+        target: Any,
+        dst_spec: str,
+        dst_folder: str = "",
+        **kwargs: Any,
+    ) -> TransferResult:
+        transferred.append((src_spec, tuple(src_paths), dst_spec, dst_folder))
+        return TransferResult(4096, "direct-tar", sha256="a" * 64)
+
+    monkeypatch.setattr(apply_mod, "transfer_data", fake_transfer)
+
+    plex_svc = Service("plex", ("plexms",), mounts=(("/config", "plexms"),), stack="homelab")
+    src_work = replace(
+        work(tmp_path, node="frodo"),
+        old_stacks=(Stack("homelab", ("docker-compose.yml",)),),
+        old_stack_of={"homelab/plex": "homelab"},
+        old_services={"homelab/plex": plex_svc},
+        archive=(("plexms", "migrated"),),
+    )
+    dst_work = replace(work(tmp_path, node="cirdan"), archive=())
+    migrate = Migrate(("plexms",), "frodo", "cirdan", ("homelab/plex",), ("homelab/plex",))
+
+    executor = Executor(
+        lambda line: None,
+        wait=5,
+        when=datetime(2026, 12, 8, 12, 0),
+        symlinks={("frodo", f"{APPDATA}/plexms"): "/mnt/nvme/plexms"},
+    )
+    executor.run(
+        {"frodo": src_node, "cirdan": dst_node},  # type: ignore[dict-item]
+        [src_work, dst_work],
+        Plan(operations=(migrate,)),
+    )
+
+    # Real target directory was copied into staging as a real folder on cirdan.
+    assert len(transferred) == 1
+    assert transferred[0][0] == "/mnt/nvme/plexms"
+    assert transferred[0][1] == ()
+    assert transferred[0][2] == APPDATA
+    # Only the symlink path on frodo was moved to archive, and sidecar recorded its symlink target.
+    archived_prefix = f"move {APPDATA}/plexms {APPDATA}/.labctl/archive/plexms-"
+    assert any(c.startswith(archived_prefix) for c in src_node.calls)
+    assert any(sc.get("symlink") == "/mnt/nvme/plexms" for sc in src_node.sidecars.values())
