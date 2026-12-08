@@ -132,12 +132,18 @@ def test_settings_edit_managed_dirs_add_and_delete(press: Keys, tmp_path: Path) 
     assert read_managed_dirs(repo / "nodes") == ("APPDATA_DIR",)
 
 
-def test_confirm_borderless_when_title_unset() -> None:
+def test_confirm_borderless_when_title_unset(press: Keys) -> None:
     from labctl.cli import menu as m
 
     assert m._INLINE_CONFIRM_STYLES["show_border"] is False
     assert m._CONFIRM_STYLES["show_border"] is True
     assert m._DANGER_CONFIRM_STYLES["show_border"] is True
+
+    # y/Y and n/N immediately confirm Yes / No on standalone confirm.
+    press.keys = ["y"]
+    assert menu.confirm("Proceed?", default=False) is True
+    press.keys = ["N"]
+    assert menu.confirm("Proceed?", default=True) is False
 
 
 def test_edit_single_node_dialog_updates_env_and_toml(
@@ -202,8 +208,8 @@ def test_run_dialog_with_real_get_rich_dialog(press: Keys, monkeypatch: pytest.M
     )
     assert res is None
 
-    # Tab past both fields to Save button, then Enter saves.
-    press.keys = ["TAB", "TAB", "ENTER"]
+    # Tab to Confirm, press 'n' to toggle to No, Tab to Save, Enter saves.
+    press.keys = ["TAB", "n", "TAB", "ENTER"]
     res = menu.run_dialog(
         "Test Node",
         [
@@ -212,7 +218,7 @@ def test_run_dialog_with_real_get_rich_dialog(press: Keys, monkeypatch: pytest.M
         ],
         header="Test description",
     )
-    assert res == {"deploy": "/srv/docker", "imp": True}
+    assert res == {"deploy": "/srv/docker", "imp": False}
 
 
 def test_add_node_dialog_adds_node_in_one_dialog(

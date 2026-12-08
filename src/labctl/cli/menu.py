@@ -69,7 +69,7 @@ _DIALOG_STYLES: dict[str, Any] = {
     "header_style": SECONDARY,
     "footer_style": VALUE,
     "error_style": "bold bright_white on dark_red",
-    "active_control_background": "grey15",
+    "active_control_background": "on deep_sky_blue4",
     "show_control_separator": False,
 }
 _DIALOG_INPUT_STYLES: dict[str, Any] = {
@@ -78,7 +78,7 @@ _DIALOG_INPUT_STYLES: dict[str, Any] = {
     "prompt_char": ": ",
     "prompt_char_style": VALUE,
     "input_style": VALUE,
-    "caret_style": "blink bright_white on deep_sky_blue4",
+    "caret_style": "blink bold black on bright_yellow",
     "caret_mode": "block",
     "error_style": "bold bright_white on dark_red",
 }
@@ -86,6 +86,7 @@ _DIALOG_CONFIRM_STYLES: dict[str, Any] = {
     "show_border": False,
     "prompt_style": "bold bright_cyan",
     "choice_style": VALUE,
+    "selection_style": "bold bright_yellow",
 }
 
 
@@ -183,6 +184,22 @@ def choose_action(
     return "select", int(index)
 
 
+def _yes_no_on_key(*, submit: bool) -> Callable[[str, Confirm], str | None]:
+    """Key handler mapping y/Y -> Yes (index 0) and n/N -> No (index 1)."""
+
+    def on_key(key: str, ctrl: Confirm) -> str | None:
+        low = key.lower() if len(key) == 1 else ""
+        if low == "y":
+            ctrl.highlighted_index = 0
+            return "ENTER" if submit else None
+        if low == "n":
+            ctrl.highlighted_index = 1
+            return "ENTER" if submit else None
+        return key
+
+    return on_key
+
+
 def confirm(
     prompt: str,
     *,
@@ -203,8 +220,10 @@ def confirm(
         console=console,
         title_text=title or None,
         header_text=_header(header),
+        footer_text="y/n • ←/→ select • Enter confirm • Esc cancel" if (title or danger) else None,
         width=_box_width(width),
         styles=styles,
+        on_key=_yes_no_on_key(submit=True),
     )
     _, index = control.run()
     return None if index is None else index == 0
@@ -297,6 +316,7 @@ def run_dialog(
                     choices=["Yes", "No"],
                     default_index=0 if field.default_bool else 1,
                     styles=_DIALOG_CONFIRM_STYLES,
+                    on_key=_yes_no_on_key(submit=False),
                 ),
             )
         else:
