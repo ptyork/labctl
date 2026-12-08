@@ -69,7 +69,7 @@ _DIALOG_STYLES: dict[str, Any] = {
     "header_style": SECONDARY,
     "footer_style": VALUE,
     "error_style": "bold bright_white on dark_red",
-    "active_control_background": "on deep_sky_blue4",
+    "active_control_background": "bright_white on deep_sky_blue4",
     "show_control_separator": False,
 }
 _DIALOG_INPUT_STYLES: dict[str, Any] = {
@@ -86,7 +86,7 @@ _DIALOG_CONFIRM_STYLES: dict[str, Any] = {
     "show_border": False,
     "prompt_style": "bold bright_cyan",
     "choice_style": VALUE,
-    "selection_style": "bold bright_yellow",
+    "selection_style": "bold bright_white",
 }
 
 
