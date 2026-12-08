@@ -213,3 +213,47 @@ def test_run_dialog_with_real_get_rich_dialog(press: Keys, monkeypatch: pytest.M
         header="Test description",
     )
     assert res == {"deploy": "/srv/docker", "imp": True}
+
+
+def test_add_node_dialog_adds_node_in_one_dialog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from labctl.cli.commands import settings as settings_mod
+    from labctl.settings import Settings, read_node_override
+    from labctl.validate import Checked
+
+    repo = tmp_path / "repo"
+    (repo / "nodes" / "_shared").mkdir(parents=True)
+    (repo / "nodes" / "cirdan").mkdir(parents=True)
+    (repo / "nodes" / "cirdan" / "docker-compose.yml").write_text("services: {}\n")
+    (repo / "nodes" / "cirdan" / "node.env").write_text(
+        "DEPLOY_DIR=/srv/docker\nAPPDATA_DIR=/srv/app\n"
+    )
+    (repo / ".git").mkdir()
+
+    captured: list[list[str]] = []
+
+    def fake_dialog(
+        title: str, fields: Sequence[menu.FormField], **kwargs: object
+    ) -> dict[str, str | bool]:
+        assert title == "Add Node"
+        captured.append([f.key for f in fields])
+        return {
+            "name": "gaga",
+            "DEPLOY_DIR": "/srv/docker",
+            "APPDATA_DIR": "/srv/app",
+            "ssh_user": "admin",
+            "helper_image": "my/helper:1",
+            "import_stacks": False,
+        }
+
+    monkeypatch.setattr(menu, "run_dialog", fake_dialog)
+    monkeypatch.setattr(settings_mod, "check_new_node", lambda s, n: Checked(n))
+    settings_mod._add_node_dialog(Settings(lab_config=repo, config_dir=tmp_path), ["cirdan"])
+
+    assert captured == [
+        ["name", "DEPLOY_DIR", "APPDATA_DIR", "ssh_user", "helper_image", "import_stacks"]
+    ]
+    assert (repo / "nodes" / "gaga" / "node.env").is_file()
+    own = read_node_override(repo / "nodes", "gaga")
+    assert own.ssh_user == "admin" and own.helper_image == "my/helper:1"

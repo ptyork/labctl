@@ -11,13 +11,13 @@ from labctl.adopt import (
     DEPLOY,
     add_node,
     dir_problem,
-    last_applied_folder,
+    read_host,
     suggest_deploy_dir,
     suggest_managed_dir,
     valid_name,
 )
 from labctl.cli import menu
-from labctl.cli.commands.add import _ask_secrets, _check_node, _report, _restore
+from labctl.cli.commands.add import _ask_secrets, _report
 from labctl.cli.commands.secrets import edit_secrets_menu
 from labctl.cli.common import edit_setting, save_setting
 from labctl.cli.render import render_checked
@@ -442,19 +442,7 @@ def _edit_nodes_menu(repo: Settings) -> None:
         if action is None:
             return
         if action == "add":
-            name = menu.edit_text(
-                "Node name",
-                title="Add Node",
-                header=(
-                    "SSH host name of the node to add to the lab config "
-                    "(imports its running compose stacks)."
-                ),
-                validators=[_node_validator(nodes)],
-                width=menu.SETTINGS_WIDTH,
-            )
-            if name is None:
-                continue
-            _add_node_dialog(repo, name.strip(), nodes)
+            _add_node_dialog(repo, nodes)
             continue
         if index is None:
             continue
@@ -473,17 +461,28 @@ def _node_form_fields(
     managed_values: dict[str, str],
     ssh_user: str,
     helper_image: str,
+    existing_nodes: list[str] | None = None,
     include_import: bool = False,
 ) -> list[menu.FormField]:
     """Shared form fields for both adding and editing a node."""
-    fields: list[menu.FormField] = [
+    fields: list[menu.FormField] = []
+    if existing_nodes is not None:
+        fields.append(
+            menu.FormField(
+                "name",
+                "Node Name",
+                default="",
+                validators=[_node_validator(existing_nodes)],
+            )
+        )
+    fields.append(
         menu.FormField(
             DEPLOY,
             DEPLOY,
             default=deploy,
             validators=[_path_validator(DEPLOY, ())],
         )
-    ]
+    )
     prior: list[str] = []
     for var in managed_vars:
         fields.append(
@@ -523,96 +522,76 @@ def _node_form_fields(
     return fields
 
 
-def _add_node_dialog(repo: Settings, name: str, others: list[str]) -> None:
-    """Interactive Dialog-based `labctl node add NAME` flow launched from the Settings TUI."""
-    console.print(f"[bold bright_cyan]Running:[/] labctl node add {escape(name)}")
+def _add_node_dialog(repo: Settings, others: list[str]) -> None:
+    """Add a node directly from a single get_rich Dialog and call add_node() internally."""
     nodes_dir = repo.nodes_dir
+    managed_vars = repo.managed_dirs
+    shared_sources, _ = read_sources(nodes_dir, "_new")
+    shared_env = {k: v for values in shared_sources for k, v in values.items()}
+    deploy_suggestion = suggest_deploy_dir(nodes_dir, others, None)
+    managed_suggestions = {
+        var: suggest_managed_dir(
+            nodes_dir,
+            others,
+            None,
+            deploy_suggestion,
+            var,
+            is_primary=(idx == 0),
+            shared_default=shared_env.get(var, ""),
+        )
+        for idx, var in enumerate(managed_vars)
+    }
+    fields = _node_form_fields(
+        managed_vars,
+        deploy=deploy_suggestion,
+        managed_values=managed_suggestions,
+        ssh_user="",
+        helper_image="",
+        existing_nodes=others,
+        include_import=True,
+    )
+    answer = menu.run_dialog(
+        "Add Node",
+        fields,
+        header=(
+            "Tab/Shift+Tab move between fields. Leave SSH User and Docker Helper Image "
+            "blank to use defaults."
+        ),
+        width=menu.SETTINGS_WIDTH,
+    )
+    if answer is None:
+        return
+    name = str(answer["name"])
+    deploy = str(answer[DEPLOY])
+    chosen_managed = {var: str(answer[var]) for var in managed_vars}
+    ssh_user = str(answer["ssh_user"])
+    helper_image = str(answer["helper_image"])
+    do_import = bool(answer.get("import_stacks", True))
+
     folder = nodes_dir / name
     if folder.exists() and any(folder.iterdir()):
         console.print(f"[red]✗ {escape(str(folder))} already exists[/]")
         return
-    try:
-        git_repo = ConfigRepo.open(repo.lab_config)
-        past = last_applied_folder(git_repo, nodes_dir, name)
-    except (SettingsError, RepoError) as exc:
-        console.print(f"[red]✗ {escape(str(exc))}[/]")
-        return
-    if past is not None:
-        try:
-            if _restore(git_repo, past, folder, None):
-                render_checked(check_new_node(repo, name))
-                return
-        except click.ClickException as exc:
-            console.print(f"[red]✗ {escape(exc.message)}[/]")
-            return
 
     shared_cfg = read_shared_node_config(nodes_dir)
-    use_ssh_user(name, shared_cfg.ssh_user)
+    use_ssh_user(name, ssh_user or shared_cfg.ssh_user)
     try:
-        host = _check_node(name)
-        usable = host is not None and host.docker and bool(host.compose)
-        if not usable:
-            if not menu.confirm(f"Add {name} anyway?", default=False):
-                console.print("[yellow]![/] Not added")
-                return
-        if host is not None and host.projects:
-            console.print(f"{escape(name)} runs:")
-            for project in host.projects:
-                where = project.working_dir or "?"
-                console.print(f"  - {escape(project.name)} ({escape(where)})")
-        managed_vars = repo.managed_dirs
-        shared_sources, _ = read_sources(nodes_dir, name)
-        shared_env = {k: v for values in shared_sources for k, v in values.items()}
-        deploy_suggestion = suggest_deploy_dir(nodes_dir, others, host)
-        managed_suggestions = {
-            var: suggest_managed_dir(
-                nodes_dir,
-                others,
-                host,
-                deploy_suggestion,
-                var,
-                is_primary=(idx == 0),
-                shared_default=shared_env.get(var, ""),
-            )
-            for idx, var in enumerate(managed_vars)
-        }
-        has_stacks = host is not None and bool(host.projects)
-        fields = _node_form_fields(
-            managed_vars,
-            deploy=deploy_suggestion,
-            managed_values=managed_suggestions,
-            ssh_user="",
-            helper_image="",
-            include_import=has_stacks,
-        )
-        answer = menu.run_dialog(
-            f"Add Node: {name}",
-            fields,
-            header=(
-                "Tab/Shift+Tab move between fields. Leave SSH User and Docker Helper Image "
-                "blank to use defaults."
-            ),
-            width=menu.SETTINGS_WIDTH,
-        )
-        if answer is None:
-            console.print("[yellow]![/] Not added")
-            return
-        deploy = str(answer[DEPLOY])
-        chosen_managed = {var: str(answer[var]) for var in managed_vars}
-        ssh_user = str(answer["ssh_user"])
-        helper_image = str(answer["helper_image"])
-        do_import = bool(answer.get("import_stacks", True))
-        if do_import and host is None:
-            console.print(f"[yellow]![/] {escape(name)}: nothing imported")
-        if ssh_user:
-            use_ssh_user(name, ssh_user)
+        host = None
+        if do_import:
+            try:
+                host = read_host(name)
+            except RemoteError as exc:
+                console.print(
+                    f"[yellow]![/] {escape(name)}: not reachable ({escape(str(exc))}); "
+                    "adding empty node"
+                )
         try:
             added = add_node(
                 repo,
                 name,
                 deploy,
                 chosen_managed[managed_vars[0]],
-                host if do_import else None,
+                host,
                 others,
                 _ask_secrets,
                 ssh_user,
