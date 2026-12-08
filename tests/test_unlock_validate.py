@@ -87,10 +87,13 @@ def test_unlock_needs_its_nodes_named(root: Path, locks: dict[str, HeldLock]) ->
 
 
 def _desired(
-    services: Services | None = None, placeholders: tuple[str, ...] = (), **not_stacks: str
+    services: Services | None = None,
+    placeholders: tuple[str, ...] = (),
+    unused_vars: tuple[str, ...] = (),
+    **not_stacks: str,
 ) -> Desired:
     built = desired("frodo", {"homelab": services or {"s0": {}, "s1": {}}})
-    env = replace(built.env, placeholders=placeholders)
+    env = replace(built.env, placeholders=placeholders, unused_vars=unused_vars)
     return replace(built, env=env, not_stacks=not_stacks)
 
 
@@ -151,3 +154,54 @@ def test_validate_only_the_nodes_named(root: Path, resolved: dict[str, Any]) -> 
     assert code == 0 and "cirdan" not in output
     code, output = run("validate", "nope")
     assert code == 1 and "Unknown node(s): nope" in output
+
+
+def test_validate_warns_on_unused_env_and_tailors_fix_hint(
+    root: Path, resolved: dict[str, Any]
+) -> None:
+    resolved["cirdan"] = _desired(unused_vars=("OLD_VAR",))
+    resolved["frodo"] = _desired()
+    code, output = run("validate")
+    assert code == 0
+    assert "! cirdan: unused in node.env: OLD_VAR" in output
+    assert "Run `labctl validate --fix` to prune unused node.env entries." in output
+
+    resolved["frodo"] = _desired(placeholders=("TOKEN",))
+    code, output = run("validate")
+    assert code == 1
+    assert (
+        "Run `labctl validate --fix` to fill missing variables and prune unused node.env entries."
+        in " ".join(output.split())
+    )
+
+
+def test_validate_fix_prompts_missing_and_prunes_unused(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from labctl.cli import menu
+    from labctl.cli.commands import validate as validate_cmd_mod
+
+    # Non-terminal --fix fails cleanly.
+    monkeypatch.setattr(validate_cmd_mod, "is_terminal", lambda: False)
+    code, output = run("validate", "--fix")
+    assert code == 1 and "requires a terminal" in output
+
+    # Terminal --fix passes batch prompt and prunes confirmed unused keys from node.env.
+    monkeypatch.setattr(validate_cmd_mod, "is_terminal", lambda: True)
+    (root / "nodes" / "cirdan" / "node.env").write_text(
+        "# keep comment\nA=1\nOLD_VAR=gone\nKEEP=yes\n"
+    )
+    seen_prompts: list[object] = []
+
+    def fake_resolve(settings: Any, node: str, *args: Any, **kwargs: Any) -> Desired:
+        seen_prompts.append(args[2])
+        assert kwargs == {"offline": True}
+        return _desired(unused_vars=("OLD_VAR",) if node == "cirdan" else ())
+
+    monkeypatch.setattr(validate_module, "resolve_desired", fake_resolve)
+    monkeypatch.setattr(menu, "confirm", lambda *a, **kw: True)
+    code, output = run("validate", "--fix", "cirdan")
+    assert code == 0
+    assert seen_prompts and callable(seen_prompts[0])
+    assert "✓ cirdan: pruned OLD_VAR from nodes/cirdan/node.env" in output
+    assert (root / "nodes" / "cirdan" / "node.env").read_text() == "# keep comment\nA=1\nKEEP=yes\n"

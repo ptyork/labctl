@@ -252,3 +252,18 @@ def test_node_name_and_host_ip_sentinels_resolve_in_bundle(repo: Settings, tmp_p
     assert cfg["container_name"] == "agent-frodo"
     assert cfg["labels"]["proxy"].endswith(":8080")
     assert desired.env.placeholders == ()
+
+
+def test_uses_dotenv_as_env_file_follows_includes(tmp_path: Path) -> None:
+    from labctl.bundle import _uses_dotenv_as_env_file
+
+    write(
+        tmp_path,
+        {
+            "docker-compose.yml": "include: [apps/app.yml]\n",
+            "apps/app.yml": "services:\n  web:\n    image: nginx\n    env_file: [../.env]\n",
+            "clean.yml": "services:\n  ok:\n    image: nginx\n    env_file: apps/other.env\n",
+        },
+    )
+    assert _uses_dotenv_as_env_file(tmp_path, ["docker-compose.yml"]) is True
+    assert _uses_dotenv_as_env_file(tmp_path, ["clean.yml"]) is False

@@ -19,15 +19,15 @@ from labctl.apply import ApplyError, NodeWork, node_work
 from labctl.bundle import NO_SERVICES
 from labctl.checks import Finding, Level, PathInfo, check_paths
 from labctl.collect import Collected
-from labctl.links import split_links
 from labctl.moves import MovePlan, plan_moves
 from labctl.planner import Add, Plan, Remove, make_plan
-from labctl.ports import PortMove, lab_clashes, moved_ports
+from labctl.ports import PortMove, moved_ports
 from labctl.remote import node_remote
 from labctl.restore import Ask, Restores, find_archives, plan_restores
 from labctl.runtime import Answers, Runtime, analyse, resolve
 from labctl.state import Dirs, NodeState
 from labctl.text import plural
+from labctl.validate import offline_problems
 
 
 class PlanError(Exception):
@@ -76,6 +76,7 @@ class Planned:
     # Problems of the lab config itself: variables nothing gives a value, per node; two services
     # publishing one port; a service linked to a container on another node.
     placeholders: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    unused_env: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     lab_problems: tuple[str, ...] = ()
     shared: tuple[str, ...] = ()  # remote storage newly mounted on more than one node
     trash: tuple[str, ...] = ()  # NODE/PROJECT taken down for good: its files are gone
@@ -260,9 +261,13 @@ def _assessed(planned: Planned, collected: Collected) -> Planned:
         for file, why in sorted(collected.nodes[node].desired.not_stacks.items())
         if file in deployed and why != NO_SERVICES
     )
+    unused_env = {
+        node: collected.nodes[node].desired.env.unused_vars
+        for node in named
+        if collected.nodes[node].desired.env.unused_vars
+    }
     lab_problems = (
-        *(clash for node in named for clash in lab_clashes(collected.nodes[node].desired)),
-        *split_links(collected.desired, named),
+        *offline_problems(collected.desired, named),
         *broken_stacks,
     )
     shared = tuple(remote_sharing(collected.desired_states, collected.recorded))
@@ -307,6 +312,7 @@ def _assessed(planned: Planned, collected: Collected) -> Planned:
     return replace(
         planned,
         placeholders=placeholders,
+        unused_env=unused_env,
         lab_problems=lab_problems,
         shared=shared,
         trash=trash,

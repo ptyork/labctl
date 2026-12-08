@@ -62,7 +62,7 @@ from labctl.bundle import (
 )
 from labctl.changes import SECRET_NAME
 from labctl.compose import ComposeError, reduce_stacks
-from labctl.envfile import EnvError, Prompt, parse_env, preview_env
+from labctl.envfile import EnvError, EnvPrompt, parse_env, preview_env
 from labctl.layout import HOME_POINTER, LOCK, MANAGED, RECORD
 from labctl.remote import (
     CONNECT_TIMEOUT,
@@ -327,7 +327,7 @@ def collect(
     settings: Settings,
     scope: Scope,
     secrets: Secrets,
-    prompt: Prompt | None,
+    prompt: EnvPrompt | None,
     repo: ConfigRepo,
     tree: str | None = None,
     locked: bool = False,

@@ -126,3 +126,56 @@ def test_secrets_round_trip(tmp_path: Path) -> None:
     assert loaded.get("cirdan", "A") == 'q"uote'
     assert loaded.get("cirdan", "B") == "b"
     assert loaded.get("frodo", "B") is None
+
+
+def test_batch_prompt_asks_all_missing_at_once_and_follows_new_refs() -> None:
+    from labctl.envfile import MissingVar
+
+    batches: list[list[MissingVar]] = []
+
+    def batch_prompt(node: str, missing: list[MissingVar]) -> dict[str, str]:
+        batches.append(list(missing))
+        if len(batches) == 1:
+            return {"OPENAI_API_KEY": "sk-batch", "DATA_DIR": "$BASE_DIR/data", "TEMP_DIR": ""}
+        return {"BASE_DIR": "/mnt"}
+
+    env = compile_env(
+        "node-a",
+        [SHARED],
+        NODE_A,
+        Secrets(),
+        ["DATA_DIR", "TEMP_DIR"],
+        batch_prompt,
+    )
+    assert [[m.name for m in b] for b in batches] == [
+        ["OPENAI_API_KEY", "DATA_DIR", "TEMP_DIR"],
+        ["BASE_DIR"],
+    ]
+    assert batches[0][0].secret is True
+    assert batches[0][1].secret is False
+    assert env.new_secrets == {"OPENAI_API_KEY": ("sk-batch", True)}
+    assert env.new_node_vars == {"DATA_DIR": "$BASE_DIR/data", "BASE_DIR": "/mnt"}
+    assert env.values["DATA_DIR"] == "/mnt/data"
+    assert env.placeholders == ("TEMP_DIR",)
+
+
+def test_unused_node_vars_follow_indirect_refs_and_ignore_shared() -> None:
+    shared = {"SHARED_ONLY": "1", "SHARED_USES_NODE": "$FROM_NODE/x"}
+    node_vars = {
+        "DEPLOY_DIR": "/srv/docker",
+        "APPDATA_DIR": "$ROOT_DIR/appdata",
+        "ROOT_DIR": "/srv",
+        "FROM_NODE": "/data",
+        "TZ": "America/New_York",  # overridden default in compose (in all_referenced)
+        "DEAD_LEAF": "old",
+        "DEAD_CHAIN": "$DEAD_LEAF/sub",
+    }
+    env = compile_env(
+        "node-a",
+        [shared],
+        node_vars,
+        Secrets(),
+        referenced=["DEPLOY_DIR", "APPDATA_DIR", "SHARED_USES_NODE"],
+        all_referenced=["DEPLOY_DIR", "APPDATA_DIR", "SHARED_USES_NODE", "TZ"],
+    )
+    assert env.unused_vars == ("DEAD_CHAIN", "DEAD_LEAF")

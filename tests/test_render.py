@@ -271,3 +271,68 @@ def test_rotated_secrets_stay_masked_in_diffs_and_prompts_hide_secrets(
 
     assert prompts.prompt_value("cirdan", "TZ", False, "UTC") == "super-secret"
     assert "cirdan: TZ = super-secret, saved to nodes/cirdan/node.env" in shown.export_text()
+
+
+def test_prompt_missing_vars_uses_single_dialog_and_masks_secrets(
+    shown: Console, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from labctl.cli import menu, prompts
+    from labctl.envfile import MissingVar
+
+    monkeypatch.setattr(prompts, "console", shown)
+    captured: list[tuple[str, list[menu.FormField]]] = []
+
+    def fake_dialog(
+        title: str, fields: list[menu.FormField], **kwargs: object
+    ) -> dict[str, str | bool]:
+        captured.append((title, list(fields)))
+        return {"API_KEY": "top-secret", "DATA_DIR": "/mnt/data", "SKIP_ME": ""}
+
+    monkeypatch.setattr(menu, "run_dialog", fake_dialog)
+    answers = prompts.prompt_missing_vars(
+        "cirdan",
+        [
+            MissingVar("API_KEY", secret=True),
+            MissingVar("DATA_DIR", suggestion="/srv/data"),
+            MissingVar("SKIP_ME"),
+        ],
+    )
+    assert answers == {"API_KEY": "top-secret", "DATA_DIR": "/mnt/data"}
+    assert len(captured) == 1 and captured[0][0] == "Missing Variables: cirdan"
+    assert [f.prompt for f in captured[0][1]] == ["API_KEY (secret)", "DATA_DIR", "SKIP_ME"]
+    out = shown.export_text()
+    assert "top-secret" not in out
+    assert "cirdan: API_KEY saved to secrets.toml" in out
+    assert "cirdan: DATA_DIR = /mnt/data, saved to nodes/cirdan/node.env" in out
+    assert "cirdan: SKIP_ME skipped" in out
+
+
+def test_render_plan_warns_on_unused_env_and_tailors_fix_hint(shown: Console) -> None:
+    from labctl.planning import Planned
+
+    state = NodeState.of("cirdan")
+    collected = Collected.of({"cirdan": Desired("cirdan", Path(), ENV, {}, state, {})})
+    collected.scope = Scope.build({"cirdan"}, ["cirdan"])
+
+    render.render_plan(collected, Planned(unused_env={"cirdan": ("OLD_A", "OLD_B")}), False)
+    out = shown.export_text()
+    assert "Unused in node.env" in out
+    assert "! cirdan: OLD_A, OLD_B" in out
+    assert "Run `labctl validate --fix` to prune unused node.env entries." in out
+
+    shown_both = Console(record=True, width=100, highlight=False)
+    render.console = shown_both
+    render.render_plan(
+        collected,
+        Planned(
+            placeholders={"cirdan": ("TOKEN",)},
+            unused_env={"cirdan": ("OLD_A",)},
+            reasons=("problems above",),
+        ),
+        False,
+    )
+    both = shown_both.export_text()
+    assert (
+        "Run `labctl validate --fix` to fill missing variables and prune unused node.env entries."
+        in both
+    )

@@ -46,7 +46,7 @@ from labctl.rollout import Applied
 from labctl.runtime import DEFER, Conflict, Port, Runtime, TakeDown
 from labctl.state import NodeState, Scope, Service, is_volume, key_label, service_name
 from labctl.text import human_size, plural
-from labctl.validate import Checked
+from labctl.validate import Checked, fix_hint
 
 
 def render_plan(collected: Collected, planned: Planned, verbose: bool) -> None:
@@ -80,6 +80,11 @@ def render_plan(collected: Collected, planned: Planned, verbose: bool) -> None:
         for note in planned.shared:
             console.print(f"  [yellow]![/] {escape(note)}")
     render_repo_notices(planned.repo_notices)
+    render_unused_env(planned.unused_env)
+    hint = fix_hint(missing=bool(planned.placeholders), unused=bool(planned.unused_env))
+    if hint:
+        prefix = "" if planned.unused_env else "\n"
+        console.print(f"{prefix}  [cyan]i[/] {escape(hint)}")
     render_findings(planned.findings)
     render_runtime(runtime)
     render_port_moves(planned.port_moves, "Published ports that change")
@@ -100,6 +105,14 @@ def render_repo_notices(notices: Sequence[str]) -> None:
     console.print("\n[bold]Repo[/] (apply asks first)")
     for notice in notices:
         console.print(f"  [yellow]![/] {escape(notice)}")
+
+
+def render_unused_env(unused: Mapping[str, tuple[str, ...]]) -> None:
+    if not unused:
+        return
+    console.print("\n[bold]Unused in node.env[/]")
+    for node, names in sorted(unused.items()):
+        console.print(f"  [yellow]![/] {node}: {escape(', '.join(names))}")
 
 
 def render_nodes(collected: Collected) -> None:
@@ -165,11 +178,15 @@ def not_a_stack(node: str, file: str, why: str) -> str:
 
 def render_checked(checked: Checked) -> None:
     """One node of the lab config, checked: valid in one line, else why not (a yml that is not a
-    stack is a warning before either)."""
+    stack or unused node.env entries are warnings before either)."""
     node, desired = checked.node, checked.desired
     if desired is not None:
         for file, why in sorted(desired.not_stacks.items()):
             console.print(f"[yellow]![/] {not_a_stack(node, file, why)}")
+    if checked.unused_env:
+        console.print(
+            f"[yellow]![/] {node}: unused in node.env: {escape(', '.join(checked.unused_env))}"
+        )
     for error in checked.errors:
         console.print(f"[red]✗[/] {escape(error)}")
     if desired is not None and checked.valid:

@@ -35,7 +35,7 @@ from labctl.envfile import (
     NODE_ENV,
     PLACEHOLDER_PREFIX,
     CompiledEnv,
-    Prompt,
+    EnvPrompt,
     append_node_vars,
     compile_env,
     node_env_file,
@@ -199,7 +199,7 @@ def resolve_desired(
     node: str,
     secrets: Secrets,
     workdir: Path,
-    prompt: Prompt | None,
+    prompt: EnvPrompt | None,
     source: Path | None = None,
     baseline: bool = False,
     address: str = "",
@@ -256,9 +256,12 @@ def resolve_desired(
     groups = _group_overrides(stack_candidates(staged, node_files))
     kept: list[str] = []
     referenced: set[str] = set()
+    all_referenced: set[str] = set()
     for group in groups:
         try:
-            referenced.update(compose_variables(staged, *group))
+            needed, every = compose_variable_sets(staged, *group)
+            referenced.update(needed)
+            all_referenced.update(every)
         except ComposeError as exc:
             label = " + ".join(group)
             if any(_is_compose_file(staged, name) for name in group):
@@ -271,6 +274,7 @@ def resolve_desired(
     managed_dirs = read_managed_dirs(nodes_dir)
     required_vars = ("DEPLOY_DIR", *managed_dirs)
     shared, node_vars = read_sources(nodes_dir, node)
+    check_unused = not baseline and not broken and not _uses_dotenv_as_env_file(staging, kept)
     env = compile_env(
         node,
         shared,
@@ -282,6 +286,7 @@ def resolve_desired(
         host_ip=(lambda: address or PLACEHOLDER_PREFIX + HOST_IP)
         if baseline or offline
         else lambda: host_ip(node_remote(node)),
+        all_referenced=[*sorted(all_referenced), *required_vars] if check_unused else None,
     )
     # One-time local writes of answers given at the prompt.
     if env.new_node_vars:
@@ -557,17 +562,72 @@ def manifest(root: Path) -> dict[str, str]:
     }
 
 
-def compose_variables(location: Location, *files: str) -> list[str]:
-    """Variables compose file(s) need a value for.
+def compose_variable_sets(location: Location, *files: str) -> tuple[list[str], list[str]]:
+    """Variables compose file(s) reference: ``(required, all_vars)``.
 
-    A variable written with a non-empty default (``${X:-foo}``) is left out: compose supplies the
-    value. An empty default (``${X:-}``) is indistinguishable from none in compose's output, so it
-    is still treated as needed.
+    ``required`` excludes variables with a non-empty default (``${X:-foo}``), because compose
+    supplies those when unset. ``all_vars`` includes every variable compose sees, so overriding a
+    default in ``node.env`` is not treated as unused.
     """
     f_args = [arg for file in files for arg in ("-f", file)]
     output = location.compose(*f_args, "config", "--variables", "--format", "json")
     data = json.loads(output) if output.strip() else {}
-    return sorted(name for name, info in data.items() if not info.get("DefaultValue"))
+    required = sorted(name for name, info in data.items() if not info.get("DefaultValue"))
+    return required, sorted(data)
+
+
+def compose_variables(location: Location, *files: str) -> list[str]:
+    """Variables compose file(s) need a value for."""
+    return compose_variable_sets(location, *files)[0]
+
+
+def _uses_dotenv_as_env_file(bundle: Path, files: Iterable[str]) -> bool:
+    """Whether any compose file (or included/extended file) mounts ``.env`` as an ``env_file``.
+
+    When a service passes ``.env`` directly via ``env_file``, Compose ``--variables`` cannot tell
+    which keys the container reads at runtime, so unused-variable detection is skipped for that
+    node.
+    """
+    visited: set[str] = set()
+    pending = [posixpath.normpath(name) for name in files]
+    while pending:
+        rel = pending.pop()
+        if rel in visited or rel.startswith(".."):
+            continue
+        visited.add(rel)
+        path = bundle / rel
+        if not path.is_file():
+            continue
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, yaml.YAMLError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        parent = posixpath.dirname(rel)
+        for inc in include_paths(path.read_text(encoding="utf-8", errors="replace")):
+            pending.append(posixpath.normpath(posixpath.join(parent, inc)))
+        services = data.get("services")
+        for service in (services if isinstance(services, dict) else {}).values():
+            if not isinstance(service, dict):
+                continue
+            extends = service.get("extends")
+            if isinstance(extends, dict) and isinstance(extends.get("file"), str):
+                pending.append(posixpath.normpath(posixpath.join(parent, extends["file"])))
+            env_file = service.get("env_file")
+            entries: list[str] = []
+            if isinstance(env_file, str):
+                entries.append(env_file)
+            elif isinstance(env_file, list):
+                for item in env_file:
+                    if isinstance(item, str):
+                        entries.append(item)
+                    elif isinstance(item, dict) and isinstance(item.get("path"), str):
+                        entries.append(item["path"])
+            for entry in entries:
+                if posixpath.normpath(posixpath.join(parent, entry)) == ".env":
+                    return True
+    return False
 
 
 def _build_bundle(lab_config: Path, node_dir: Path, bundle: Path) -> list[str]:

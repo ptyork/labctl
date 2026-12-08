@@ -6,10 +6,12 @@ into the bundle is plain literal values that compose does not need to interpolat
 
 from __future__ import annotations
 
+import inspect
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeGuard, cast
 
 from labctl.settings import Secrets
 
@@ -24,8 +26,28 @@ PLACEHOLDER_PREFIX = "/labctl-missing/"
 VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _REF = re.compile(rf"\$(?:({VAR_NAME.pattern})|\{{({VAR_NAME.pattern})\}})")
 
+
+@dataclass(frozen=True)
+class MissingVar:
+    """One missing variable needing a value in node.env or secrets.toml."""
+
+    name: str
+    secret: bool = False
+    suggestion: str = ""
+
+
 # (node, variable, is_secret, suggested value or "") -> value, or None to leave a placeholder.
 Prompt = Callable[[str, str, bool, str], str | None]
+# (node, missing vars) -> {name: value} for those answered; omitted/blank names stay placeholders.
+BatchPrompt = Callable[[str, Sequence[MissingVar]], Mapping[str, str]]
+EnvPrompt = Prompt | BatchPrompt
+
+
+def _is_batch_prompt(prompt: EnvPrompt) -> TypeGuard[BatchPrompt]:
+    try:
+        return len(inspect.signature(prompt).parameters) == 2
+    except (TypeError, ValueError):
+        return False
 
 
 class EnvError(Exception):
@@ -55,6 +77,7 @@ class CompiledEnv:
     new_secrets: Mapping[str, tuple[str, bool]] = field(default_factory=dict)
     secret_keys: tuple[str, ...] = ()  # variables whose value is a secret (never shown)
     host_ip: str = ""  # the node's address, when a `_HOST_IP_` value needed it
+    unused_vars: tuple[str, ...] = ()  # entries in node.env nothing references
 
     @property
     def secret_values(self) -> frozenset[str]:
@@ -71,9 +94,10 @@ def compile_env(
     node_vars: Mapping[str, str],
     secrets: Secrets,
     referenced: Iterable[str],
-    prompt: Prompt | None = None,
+    prompt: EnvPrompt | None = None,
     suggestions: Mapping[str, str] | None = None,
     host_ip: Callable[[], str] | None = None,
+    all_referenced: Iterable[str] | None = None,
 ) -> CompiledEnv:
     """
     Merge, fill secrets and the host IP, find missing variables, expand references.
@@ -88,20 +112,24 @@ def compile_env(
         secrets (Secrets):
             The values for ``_SECRET_`` variables.
         referenced (Iterable[str]):
-            Every variable the node's compose files use (``docker compose config --variables``).
-        prompt (Prompt | None):
-            Asks for missing values; with none, or no answer, a variable gets a placeholder and is
-            listed in ``placeholders`` (default: None).
+            Every variable the node's compose files need (without a default).
+        prompt (EnvPrompt | None):
+            Asks for missing values (single-variable ``Prompt`` or multi-field ``BatchPrompt``);
+            with none, or no answer, a variable gets a placeholder and is listed in
+            ``placeholders`` (default: None).
         suggestions (Mapping[str, str] | None):
             A variable -> another whose value is offered as the prompt's default (e.g. DEPLOY_DIR
             -> APPDATA_DIR) (default: None).
         host_ip (Callable[[], str] | None):
             The node's address for `_HOST_IP_` values; only called when one is used
             (default: None).
+        all_referenced (Iterable[str] | None):
+            All variables compose references (including defaulted ones) plus required labctl vars,
+            used to detect unused ``node.env`` entries; None skips unused detection (default: None).
 
     Returns:
         CompiledEnv:
-            The expanded values, the placeholders, and the answers to save.
+            The expanded values, the placeholders, unused ``node.env`` entries, and answers to save.
 
     Raises:
         EnvError:
@@ -113,6 +141,7 @@ def compile_env(
         merged.update(values)
         shared_keys.update(values)
     merged.update(node_vars)
+    raw_merged = dict(merged)
 
     placeholders: list[str] = []
     new_node_vars: dict[str, str] = {}
@@ -127,23 +156,27 @@ def compile_env(
         except EnvError:
             return ""
 
-    def ask(name: str, secret: bool) -> str:
-        answer = prompt(node, name, secret, "" if secret else suggest(name)) if prompt else None
-        if answer is None:
+    def record_answer(name: str, secret: bool, answer: str | None) -> str:
+        if answer is None or answer == "":
             placeholders.append(name)
             return PLACEHOLDER_PREFIX + name
         if secret:
             new_secrets[name] = (answer, name in shared_keys and name not in node_vars)
         else:
             new_node_vars[name] = answer
+            raw_merged[name] = answer
         return answer
 
     address = ""
     secret_keys = tuple(sorted(key for key, value in merged.items() if value == SECRET))
+    missing_secrets: list[str] = []
     for key, value in list(merged.items()):
         if value == SECRET:
             known = secrets.get(node, key)
-            merged[key] = known if known is not None else ask(key, secret=True)
+            if known is not None:
+                merged[key] = known
+            else:
+                missing_secrets.append(key)
         elif value == HOST_IP:
             if host_ip is None:
                 raise EnvError(f"{node}: {key} is {HOST_IP}, but the node's address is not known")
@@ -155,8 +188,53 @@ def compile_env(
     wanted = set(referenced)
     for value in list(merged.values()):
         wanted.update(match.group(1) or match.group(2) for match in _REF.finditer(value))
-    for name in sorted(wanted - merged.keys()):
-        merged[name] = ask(name, secret=False)
+    missing_vars = sorted(wanted - merged.keys())
+
+    if prompt is not None and _is_batch_prompt(prompt):
+        batch = [
+            *(MissingVar(key, secret=True) for key in missing_secrets),
+            *(MissingVar(name, secret=False, suggestion=suggest(name)) for name in missing_vars),
+        ]
+        while batch:
+            answers = prompt(node, batch)
+            added_values: list[str] = []
+            for item in batch:
+                val = answers.get(item.name)
+                merged[item.name] = record_answer(item.name, item.secret, val)
+                if val and not item.secret:
+                    added_values.append(val)
+            extra: set[str] = set()
+            for val in added_values:
+                extra.update(match.group(1) or match.group(2) for match in _REF.finditer(val))
+            batch = [
+                MissingVar(name, secret=False, suggestion=suggest(name))
+                for name in sorted(extra - merged.keys())
+            ]
+    else:
+        single = None if prompt is None else cast(Prompt, prompt)
+        for key in missing_secrets:
+            ans = single(node, key, True, "") if single else None
+            merged[key] = record_answer(key, True, ans)
+        for name in missing_vars:
+            ans = single(node, name, False, suggest(name)) if single else None
+            merged[name] = record_answer(name, False, ans)
+
+    unused_vars: tuple[str, ...] = ()
+    if all_referenced is not None:
+        used: set[str] = set()
+        pending = list(all_referenced)
+        while pending:
+            name = pending.pop()
+            if name in used:
+                continue
+            used.add(name)
+            raw_val = raw_merged.get(name)
+            if raw_val is not None:
+                for match in _REF.finditer(raw_val):
+                    ref = match.group(1) or match.group(2)
+                    if ref and ref not in used:
+                        pending.append(ref)
+        unused_vars = tuple(sorted(key for key in node_vars if key not in used))
 
     return CompiledEnv(
         values={key: _expand(key, merged) for key in merged},
@@ -165,6 +243,7 @@ def compile_env(
         new_secrets=new_secrets,
         secret_keys=secret_keys,
         host_ip=address,
+        unused_vars=unused_vars,
     )
 
 

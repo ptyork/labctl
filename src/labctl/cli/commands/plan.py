@@ -11,7 +11,7 @@ from rich.markup import escape
 
 from labctl.cli import menu
 from labctl.cli.common import is_terminal, load_settings
-from labctl.cli.prompts import ask_restore, prompt_value
+from labctl.cli.prompts import ask_restore, prompt_missing_vars
 from labctl.cli.render import (
     choice_label,
     describe,
@@ -150,7 +150,7 @@ def _run(
 
     secrets = Secrets.load(settings.secrets_file)
     tty = is_terminal()
-    prompt = prompt_value if tty else None
+    prompt = prompt_missing_vars if tty else None
     try:
         fetched = repo.fetch()
         ask_ff = _ask_fast_forward if tty and not yes else None
