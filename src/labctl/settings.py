@@ -25,7 +25,7 @@ import os
 import re
 import tempfile
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,7 +34,10 @@ from labctl.docker import HELPER as DEFAULT_HELPER
 
 _SECRETS = "secrets.toml"
 NODE_CONFIG = "node.toml"  # in nodes/<node>/ (and optional nodes/_shared/): labctl-only node config
+DEFAULT_MANAGED_DIRS: tuple[str, ...] = ("APPDATA_DIR",)
 _NODE_CONFIG_KEYS = frozenset({"ssh_user", "helper_image"})
+_SHARED_CONFIG_KEYS = frozenset({"ssh_user", "helper_image", "managed_dirs"})
+_ENV_VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _USER_NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*")
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 _TOML_ESCAPES = {
@@ -73,6 +76,43 @@ def helper_image_problem(image: str) -> str:
         or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in image)
     ):
         return f"'{image}' is not an image reference"
+    return ""
+
+
+def parse_managed_dirs(raw: str | Sequence[str]) -> list[str]:
+    """Split comma- or whitespace-separated managed dir variable names."""
+    parts = [raw] if isinstance(raw, str) else list(raw)
+    result: list[str] = []
+    for part in parts:
+        for item in re.split(r"[,\s]+", part.strip()):
+            if item:
+                result.append(item)
+    return result
+
+
+def managed_dir_name_problem(name: str) -> str:
+    """Why ``name`` cannot be a managed directory env variable name ("" when it can)."""
+    if not _ENV_VAR_NAME.fullmatch(name):
+        return f"'{name}' is not a valid env variable name (use letters, digits and _)"
+    if name == "DEPLOY_DIR":
+        return "DEPLOY_DIR cannot be a managed data directory"
+    if name == "volume":
+        return "'volume' is reserved for named volumes"
+    return ""
+
+
+def managed_dirs_problem(names: Sequence[str]) -> str:
+    """Why ``names`` is not a valid list of managed dir env variable names ("" when valid)."""
+    if not names:
+        return "At least one managed directory variable is required"
+    seen: set[str] = set()
+    for name in names:
+        problem = managed_dir_name_problem(name)
+        if problem:
+            return problem
+        if name in seen:
+            return f"Duplicate managed directory variable: '{name}'"
+        seen.add(name)
     return ""
 
 
@@ -167,27 +207,45 @@ class NodeConfig:
 
     ssh_user: str = ""
     helper_image: str = ""
+    managed_dirs: tuple[str, ...] = ()
 
 
 def node_config_file(nodes_dir: Path, node: str) -> Path:
     return nodes_dir / node / NODE_CONFIG
 
 
-def _read_node_toml(path: Path, label: str) -> dict[str, str]:
+def _read_node_toml_raw(
+    path: Path, label: str, *, shared: bool = False
+) -> tuple[dict[str, str], tuple[str, ...]]:
     if not path.is_file():
-        return {}
+        return {}, ()
     try:
         data = _read_toml(path)
     except tomllib.TOMLDecodeError as exc:
         raise SettingsError(f"{label}: {path.name}: {exc}") from exc
-    unknown = sorted(set(data) - _NODE_CONFIG_KEYS)
+    if not shared and "managed_dirs" in data:
+        raise SettingsError(
+            f"{label}: {path.name}: managed_dirs may only be set in nodes/_shared/{NODE_CONFIG}"
+        )
+    allowed = _SHARED_CONFIG_KEYS if shared else _NODE_CONFIG_KEYS
+    unknown = sorted(set(data) - allowed)
     if unknown:
         raise SettingsError(
             f"{label}: {path.name}: unknown key(s): {', '.join(unknown)} "
-            f"(supported: {', '.join(sorted(_NODE_CONFIG_KEYS))})"
+            f"(supported: {', '.join(sorted(allowed))})"
         )
-    result: dict[str, str] = {}
+    strings: dict[str, str] = {}
+    managed_dirs: tuple[str, ...] = ()
     for key, value in data.items():
+        if key == "managed_dirs":
+            if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                raise SettingsError(f"{label}: {path.name}: managed_dirs must be a list of strings")
+            cleaned_list = [v.strip() for v in value if v.strip()]
+            problem = managed_dirs_problem(cleaned_list)
+            if problem:
+                raise SettingsError(f"{label}: managed_dirs: {problem}")
+            managed_dirs = tuple(cleaned_list)
+            continue
         if not isinstance(value, str):
             raise SettingsError(f"{label}: {path.name}: {key} must be a string")
         cleaned = value.strip()
@@ -199,54 +257,83 @@ def _read_node_toml(path: Path, label: str) -> dict[str, str]:
             problem = helper_image_problem(cleaned)
             if problem:
                 raise SettingsError(f"{label}: helper_image: {problem}")
-        result[key] = cleaned
-    return result
+        strings[key] = cleaned
+    return strings, managed_dirs
 
 
 def read_shared_node_config(nodes_dir: Path) -> NodeConfig:
     """Lab-wide node defaults from nodes/_shared/node.toml (empty when absent)."""
-    raw = _read_node_toml(node_config_file(nodes_dir, "_shared"), "_shared")
+    strings, managed_dirs = _read_node_toml_raw(
+        node_config_file(nodes_dir, "_shared"), "_shared", shared=True
+    )
     return NodeConfig(
-        ssh_user=raw.get("ssh_user", ""),
-        helper_image=raw.get("helper_image", ""),
+        ssh_user=strings.get("ssh_user", ""),
+        helper_image=strings.get("helper_image", ""),
+        managed_dirs=managed_dirs,
+    )
+
+
+def read_managed_dirs(nodes_dir: Path) -> tuple[str, ...]:
+    """Lab-wide managed data directory env variable names (default: ('APPDATA_DIR',))."""
+    if not nodes_dir.is_dir():
+        return DEFAULT_MANAGED_DIRS
+    return read_shared_node_config(nodes_dir).managed_dirs or DEFAULT_MANAGED_DIRS
+
+
+def read_node_override(nodes_dir: Path, node: str) -> NodeConfig:
+    """A node's own overrides from nodes/<node>/node.toml only (no _shared defaults)."""
+    strings, _ = _read_node_toml_raw(node_config_file(nodes_dir, node), node, shared=False)
+    return NodeConfig(
+        ssh_user=strings.get("ssh_user", ""),
+        helper_image=strings.get("helper_image", ""),
     )
 
 
 def read_node_config(nodes_dir: Path, node: str) -> NodeConfig:
     """A node's labctl config: nodes/_shared/node.toml overridden by nodes/<node>/node.toml."""
-    merged = _read_node_toml(node_config_file(nodes_dir, "_shared"), "_shared")
-    merged.update(_read_node_toml(node_config_file(nodes_dir, node), node))
+    shared_str, managed_dirs = _read_node_toml_raw(
+        node_config_file(nodes_dir, "_shared"), "_shared", shared=True
+    )
+    own_str, _ = _read_node_toml_raw(node_config_file(nodes_dir, node), node, shared=False)
+    merged = {**shared_str, **own_str}
     return NodeConfig(
         ssh_user=merged.get("ssh_user", ""),
         helper_image=merged.get("helper_image", ""),
+        managed_dirs=managed_dirs,
     )
 
 
 def write_node_config(nodes_dir: Path, node: str, config: NodeConfig) -> None:
     """Write non-empty fields to nodes/<node>/node.toml (removes the file when all empty)."""
     path = node_config_file(nodes_dir, node)
-    entries = [
-        (key, value)
-        for key, value in (("ssh_user", config.ssh_user), ("helper_image", config.helper_image))
-        if value
-    ]
-    if not entries:
+    lines: list[str] = []
+    if config.ssh_user:
+        lines.append(_toml_line("ssh_user", config.ssh_user))
+    if config.helper_image:
+        lines.append(_toml_line("helper_image", config.helper_image))
+    if node == "_shared" and config.managed_dirs:
+        items = ", ".join(_toml_string(name) for name in config.managed_dirs)
+        lines.append(f"managed_dirs = [{items}]")
+    if not lines:
         if path.is_file():
             path.unlink()
         return
-    text = "\n".join(_toml_line(key, value) for key, value in entries) + "\n"
-    _atomic_write(path, text)
+    _atomic_write(path, "\n".join(lines) + "\n")
 
 
 def node_configs(nodes_dir: Path, nodes: Iterable[str]) -> dict[str, NodeConfig]:
     """Read node.toml (with _shared/node.toml defaults) for each named node."""
-    shared = _read_node_toml(node_config_file(nodes_dir, "_shared"), "_shared")
+    shared_str, managed_dirs = _read_node_toml_raw(
+        node_config_file(nodes_dir, "_shared"), "_shared", shared=True
+    )
     configs: dict[str, NodeConfig] = {}
     for node in nodes:
-        merged = {**shared, **_read_node_toml(node_config_file(nodes_dir, node), node)}
+        own_str, _ = _read_node_toml_raw(node_config_file(nodes_dir, node), node, shared=False)
+        merged = {**shared_str, **own_str}
         configs[node] = NodeConfig(
             ssh_user=merged.get("ssh_user", ""),
             helper_image=merged.get("helper_image", ""),
+            managed_dirs=managed_dirs,
         )
     return configs
 
@@ -368,6 +455,10 @@ class Settings:
     @property
     def nodes_dir(self) -> Path:
         return self.lab_config / "nodes"
+
+    @property
+    def managed_dirs(self) -> tuple[str, ...]:
+        return read_managed_dirs(self.nodes_dir)
 
     def node_names(self) -> list[str]:
         return node_names(self.nodes_dir)

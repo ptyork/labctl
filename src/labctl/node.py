@@ -43,6 +43,35 @@ if [ "$(stat -c %d "$1")" != "$(stat -c %d "$(dirname "$2")")" ]; then echo else
 mv -T -- "$1" "$2"
 """
 
+# In the helper: move every entry inside $1 (including dotfiles like .labctl) UP into its existing
+# ancestor $2 (same filesystem), then remove $1. Refuses if any entry would collide in $2.
+_MOVE_UP = """\
+set -eu
+src="$1"
+dst="$2"
+if [ ! -d "$src" ] || [ ! -d "$dst" ]; then echo "not a directory: $src -> $dst" >&2; exit 1; fi
+if [ "$(stat -c %d "$src")" != "$(stat -c %d "$dst")" ]; then echo elsewhere; exit 0; fi
+rel="${src#$dst/}"
+top="${rel%%/*}"
+for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
+  [ -e "$entry" ] || [ -L "$entry" ] || continue
+  base=$(basename "$entry")
+  if [ "$base" = "$top" ]; then
+    echo "target already exists: $dst/$base" >&2
+    exit 1
+  fi
+  if [ -e "$dst/$base" ] || [ -L "$dst/$base" ]; then
+    echo "target already exists: $dst/$base" >&2
+    exit 1
+  fi
+done
+for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
+  [ -e "$entry" ] || [ -L "$entry" ] || continue
+  mv -T -- "$entry" "$dst/$(basename "$entry")"
+done
+rmdir "$src" 2>/dev/null || true
+"""
+
 # In the helper, on /x: check CoW reflink capability and inspect newest non-failed archives for
 # each src=dst pair. Only archives whose sidecar has reason=="migrated" are eligible for reuse;
 # others (e.g. "removed") are reported as skipped.
@@ -274,6 +303,13 @@ class Node:
                 It failed, or the copy differs from the original (the copy is removed).
         """
         root = posixpath.commonpath([now, new])
+        if root == new and now != new:
+            rel_src = posixpath.relpath(now, root)
+            if self.helper(root, _MOVE_UP, f"/x/{rel_src}", "/x").strip() != "elsewhere":
+                return partial(self.move, new, now)
+            raise NodeError(
+                f"{self.name}: cannot move {now} into ancestor {new} across filesystems"
+            )
         inside = [f"/x/{posixpath.relpath(path, root)}" for path in (now, new)]
         if self.helper(root, _MOVE, *inside).strip() != "elsewhere":
             return partial(self.move, new, now)

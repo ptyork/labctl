@@ -23,6 +23,7 @@ from labctl.node import Node, lock, unlock
 from labctl.remote import Remote, execute, node_remote
 from labctl.settings import Settings, SettingsError
 from labctl.stack import deploy_dir_on
+from labctl.state import Dirs
 
 STAMP_FORMAT = "%Y%m%d-%H%M%S"
 _STAMP_LENGTH = len("YYYYMMDD-HHMMSS")
@@ -387,21 +388,13 @@ def parse_age(text: str) -> timedelta:
 #############################################################################
 
 
-def archive_dirs(settings: Settings, node: str, remote: Remote) -> tuple[str, str]:
+def archive_dirs(settings: Settings, node: str, remote: Remote) -> tuple[tuple[str, ...], str]:
     """
     Where a node's archives are: where its last apply put things, else where the repo says.
 
-    Args:
-        settings (Settings):
-            The lab config.
-        node (str):
-            The node.
-        remote (Remote):
-            The node's shell.
-
     Returns:
-        tuple[str, str]:
-            The data archive and the files archive.
+        tuple[tuple[str, ...], str]:
+            The data archive directories (one per outermost managed root) and the files archive.
 
     Raises:
         SettingsError:
@@ -411,16 +404,27 @@ def archive_dirs(settings: Settings, node: str, remote: Remote) -> tuple[str, st
     if not deploy:
         raise SettingsError(f"{node}: DEPLOY_DIR is not set")
     record = execute(["cat", f"{deploy}/{RECORD}"], "/", remote)
-    appdata = ""
+    managed: list[tuple[str, str]] = []
     if record.code == 0:
         try:
-            appdata = str(json.loads(record.stdout).get("appdata_dir", ""))
-        except ValueError:
+            data = json.loads(record.stdout)
+            raw_managed = data.get("managed_dirs")
+            if isinstance(raw_managed, list) and raw_managed:
+                managed = [(str(item[0]), str(item[1])) for item in raw_managed]
+            elif isinstance(raw_managed, dict) and raw_managed:
+                managed = [(str(k), str(v)) for k, v in raw_managed.items()]
+            elif data.get("appdata_dir"):
+                managed = [("APPDATA_DIR", str(data["appdata_dir"]))]
+        except (ValueError, IndexError, TypeError):
             pass
-    appdata = appdata or preview_env(settings.nodes_dir, node).get("APPDATA_DIR", "")
-    if not appdata:
-        raise SettingsError(f"{node}: APPDATA_DIR is not set")
-    return f"{appdata}/{ARCHIVE_DIR}", f"{deploy}/{FILES_ARCHIVE}"
+    if not managed:
+        env = preview_env(settings.nodes_dir, node)
+        managed = [(var, env[var]) for var in settings.managed_dirs if env.get(var)]
+    if not managed:
+        names = ", ".join(settings.managed_dirs)
+        raise SettingsError(f"{node}: none of {names} is set")
+    dirs = Dirs.from_managed(deploy, managed)
+    return tuple(f"{root}/{ARCHIVE_DIR}" for root in dirs.root_paths), f"{deploy}/{FILES_ARCHIVE}"
 
 
 def read_node_archive(settings: Settings, name: str) -> NodeArchive:
@@ -434,11 +438,13 @@ def read_node_archive(settings: Settings, name: str) -> NodeArchive:
             The node could not be reached.
     """
     remote = node_remote(name)
-    data_dir, files_dir = archive_dirs(settings, name, remote)
-    return read_archive(name, Node(remote), data_dir, files_dir)
+    data_dirs, files_dir = archive_dirs(settings, name, remote)
+    return read_archive(name, Node(remote), data_dirs, files_dir)
 
 
-def read_archive(name: str, node: Node, data_dir: str, files_dir: str) -> NodeArchive:
+def read_archive(
+    name: str, node: Node, data_dir: str | Sequence[str], files_dir: str
+) -> NodeArchive:
     """
     Read what a node's archives hold (read-only).
 
@@ -447,8 +453,8 @@ def read_archive(name: str, node: Node, data_dir: str, files_dir: str) -> NodeAr
             The node's name.
         node (Node):
             The node.
-        data_dir (str):
-            The data archive.
+        data_dir (str | Sequence[str]):
+            The data archive directory (or directories, one per outermost managed root).
         files_dir (str):
             The files archive.
 
@@ -457,9 +463,11 @@ def read_archive(name: str, node: Node, data_dir: str, files_dir: str) -> NodeAr
             Its entries and orphaned sidecars. An archive that is not there is empty (it is checked
             first: mounting a missing directory would create it).
     """
+    data_dirs = (data_dir,) if isinstance(data_dir, str) else tuple(dict.fromkeys(data_dir))
     entries: list[Entry] = []
     orphans: list[tuple[str, str]] = []
-    for folder, files in ((data_dir, False), (files_dir, True)):
+    targets: list[tuple[str, bool]] = [(d, False) for d in data_dirs] + [(files_dir, True)]
+    for folder, files in targets:
         if node.exists(folder):
             found, lost = parse_listing(folder, files, node.helper(folder, _LIST, read_only=True))
             entries += found

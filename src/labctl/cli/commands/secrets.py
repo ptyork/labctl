@@ -94,40 +94,56 @@ def secrets_unset(key: str, node: str | None) -> None:
 
 @secrets_cmd.command(name="edit")
 def secrets_edit() -> None:
-    """Choose a secret and edit it, or add one. Esc leaves."""
+    """Choose a secret and edit it, or add/delete one. Esc leaves."""
+    edit_secrets_menu(back_label="quit")
+
+
+def edit_secrets_menu(*, back_label: str = "back") -> None:
+    """Interactive secrets picker using custom hotkeys (Enter edit, a add, d delete)."""
     path = secrets_file()
     selected = 0
     while True:
         secrets = Secrets.load(path)
         entries = secrets.entries()
         width = max((len(_scope(n)) for n, _, _ in entries), default=0)
-        options = [
-            "+ add a secret",
-            *menu.rows([(f"{_scope(n).ljust(width)}  {k}", escape(v)) for n, k, v in entries]),
-        ]
-        index = menu.choose(f"Secrets in {path}", options, selected)
-        if index is None:
+        options = menu.rows([(f"{_scope(n).ljust(width)}  {k}", escape(v)) for n, k, v in entries])
+        action, index = menu.choose_action(
+            f"Secrets in {path}",
+            options,
+            actions={"a": "add", "d": "delete", "DELETE": "delete"},
+            footer=f"Enter edit • a add • d delete • Esc {back_label}",
+            selected=selected,
+            empty_label="(no secrets — press a to add)",
+            index_actions=("delete",),
+        )
+        if action is None:
             return
-        selected = index
-        if index == 0:
+        if action == "add":
             _add(secrets, path)
             continue
-        node, key, value = entries[index - 1]
+        if index is None:
+            continue
+        selected = index
+        node, key, value = entries[index]
+        if action == "delete":
+            if menu.confirm(f"Remove {key} ({_scope(node)})?", default=False):
+                table = secrets.table(node)
+                table.pop(key, None)
+                if node and not table:
+                    secrets.nodes.pop(node, None)
+                secrets.save(path)
+                console.print(f"[green]✓[/] {key} removed ({_scope(node)})")
+            continue
         new = menu.edit_text(
             f"Value for {key} ({_scope(node)})",
             value,
-            header="Clear the value to remove the secret.",
+            validators=[_required],
         )
         if new is None or new == value:
             continue
-        table = secrets.table(node)
-        if new:
-            table[key] = new
-            console.print(f"[green]✓[/] {key} updated ({_scope(node)})")
-        else:
-            del table[key]
-            console.print(f"[green]✓[/] {key} removed ({_scope(node)})")
+        secrets.table(node)[key] = new
         secrets.save(path)
+        console.print(f"[green]✓[/] {key} updated ({_scope(node)})")
 
 
 def _add(secrets: Secrets, path: Path) -> None:

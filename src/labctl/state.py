@@ -19,10 +19,75 @@ ALL = "all"
 
 @dataclass(frozen=True)
 class Dirs:
-    """A node's two configured roots: where its compose files live and where app data lives."""
+    """A node's configured roots: deploy_dir and one or more managed data directories."""
 
     deploy_dir: str
-    appdata_dir: str
+    appdata_dir: str = ""
+    managed: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.managed and self.appdata_dir:
+            object.__setattr__(self, "managed", (("APPDATA_DIR", self.appdata_dir),))
+        elif self.managed:
+            normalized = tuple(
+                (name, str(PurePosixPath(path)) if path else path) for name, path in self.managed
+            )
+            object.__setattr__(self, "managed", normalized)
+            if not self.appdata_dir:
+                object.__setattr__(self, "appdata_dir", normalized[0][1])
+
+    @classmethod
+    def from_managed(cls, deploy_dir: str, managed: Iterable[tuple[str, str]]) -> Dirs:
+        items = tuple((name, path) for name, path in managed if path)
+        primary = items[0][1] if items else ""
+        return cls(deploy_dir=deploy_dir, appdata_dir=primary, managed=items)
+
+    @property
+    def roots(self) -> tuple[tuple[str, str], ...]:
+        """Outermost (non-nested) managed roots as ``(var_name, path)``, in managed order.
+
+        Overlapping or identical managed dirs collapse to their outermost ancestor:
+        ``A=/abc, B=/abc/b, C=/cba`` -> ``(("A", "/abc"), ("C", "/cba"))``.
+        """
+        candidates: list[tuple[str, PurePosixPath]] = []
+        for name, raw in self.managed:
+            if not raw:
+                continue
+            path = PurePosixPath(raw)
+            if any(path == existing or path.is_relative_to(existing) for _, existing in candidates):
+                continue
+            candidates = [(n, p) for n, p in candidates if not p.is_relative_to(path)]
+            candidates.append((name, path))
+        return tuple((name, str(path)) for name, path in candidates)
+
+    @property
+    def root_paths(self) -> tuple[str, ...]:
+        """Outermost managed root paths (where .labctl/{incoming,archive} live)."""
+        return tuple(path for _, path in self.roots)
+
+    @property
+    def primary_root(self) -> str:
+        """The outermost root containing the primary (first) managed dir (for volume archives)."""
+        if not self.managed:
+            return self.appdata_dir
+        primary = PurePosixPath(self.managed[0][1])
+        for _, root in self.roots:
+            if primary == PurePosixPath(root) or primary.is_relative_to(root):
+                return root
+        return self.appdata_dir
+
+    @property
+    def primary_root_var(self) -> str:
+        """Var name of the outermost root containing the primary managed dir."""
+        primary = self.primary_root
+        for var, root in self.roots:
+            if root == primary:
+                return var
+        return self.managed[0][0] if self.managed else "APPDATA_DIR"
+
+    @property
+    def is_default_single(self) -> bool:
+        return self.managed == (("APPDATA_DIR", self.appdata_dir),)
 
 
 @dataclass(frozen=True)
@@ -225,28 +290,75 @@ def volume_name(key: str) -> str:
     return key.removeprefix(_VOLUME_PREFIX)
 
 
+def make_data_key(root_var: str, rel: str, primary_root_var: str) -> str:
+    """Data key for ``rel`` under ``root_var``: bare for primary, ``VAR:rel`` otherwise."""
+    return rel if root_var == primary_root_var else f"{root_var}:{rel}"
+
+
+def split_data_key(key: str) -> tuple[str, str]:
+    """``(root_var, rel_path)`` for a non-volume data key (``""`` for the primary root)."""
+    if not is_volume(key) and ":" in key:
+        prefix, rel = key.split(":", 1)
+        if prefix and "/" not in prefix:
+            return prefix, rel
+    return "", key
+
+
+def key_root_and_rel(root_or_dirs: str | Dirs, key: str) -> tuple[str, str]:
+    """``(outermost_root_path, rel_path)`` for a non-volume data key."""
+    if isinstance(root_or_dirs, str):
+        _, rel = split_data_key(key)
+        return root_or_dirs, rel
+    var, rel = split_data_key(key)
+    if not var:
+        return root_or_dirs.primary_root, rel
+    for rvar, rpath in root_or_dirs.roots:
+        if rvar == var:
+            return rpath, rel
+    for mvar, mpath in root_or_dirs.managed:
+        if mvar == var:
+            mp = PurePosixPath(mpath)
+            for _, rpath in root_or_dirs.roots:
+                if mp == PurePosixPath(rpath) or mp.is_relative_to(rpath):
+                    extra = mp.relative_to(rpath).as_posix()
+                    return rpath, rel if extra == "." else f"{extra}/{rel}"
+    return root_or_dirs.primary_root, rel
+
+
 def under(path: str, parent: str) -> bool:
     """``path`` is strictly inside ``parent``."""
-    return path != parent and PurePosixPath(path).is_relative_to(parent)
+    if is_volume(path) or is_volume(parent):
+        return False
+    p_root, p_rel = split_data_key(path)
+    q_root, q_rel = split_data_key(parent)
+    if p_root != q_root:
+        return False
+    return p_rel != q_rel and PurePosixPath(p_rel).is_relative_to(q_rel)
 
 
 def overlaps(a: str, b: str) -> bool:
-    """Same data, or one inside the other. Volumes only overlap themselves."""
+    """Same data, or one inside the other. Volumes and keys in different roots never overlap."""
     if is_volume(a) or is_volume(b):
         return a == b
     return a == b or under(a, b) or under(b, a)
 
 
 def key_label(key: str) -> str:
-    """A data key as the plan shows it: ``plex/`` or ``volume lab-node-a_pgdata``."""
+    """A data key as shown in plans: ``plex/``, ``DB_DIR:pg/``, or ``volume lab_pgdata``."""
     return f"volume {volume_name(key)}" if is_volume(key) else f"{key}/"
 
 
-def data_spec(root: str, key: str) -> str:
-    """What a probe takes for a data key: the absolute path under ``root``, or the volume key."""
-    return key if is_volume(key) else str(PurePosixPath(root) / key)
+def data_spec(root: str | Dirs, key: str) -> str:
+    """What a probe takes for a data key: the absolute path under its root, or the volume key."""
+    if is_volume(key):
+        return key
+    base, rel = key_root_and_rel(root, key)
+    return str(PurePosixPath(base) / rel)
 
 
-def mount_spec(root: str, key: str) -> str:
-    """A data key as docker -v takes it: the directory under ``root``, or the volume's name."""
-    return volume_name(key) if is_volume(key) else f"{root}/{key}"
+def mount_spec(root: str | Dirs, key: str) -> str:
+    """A data key as docker -v takes it: the directory under its root, or the volume's name."""
+    if is_volume(key):
+        return volume_name(key)
+    base, rel = key_root_and_rel(root, key)
+    return f"{base}/{rel}"

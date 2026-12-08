@@ -163,7 +163,7 @@ class Record:
     node: str = ""  # the node it was applied to
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "version": RECORD_VERSION,
             "applied_at": self.applied_at,
             "node": self.node,
@@ -174,6 +174,9 @@ class Record:
             "stacks": {stack.name: list(stack.files) for stack in self.stacks},
             "manifest": dict(self.manifest),
         }
+        if self.dirs.managed and not self.dirs.is_default_single:
+            payload["managed_dirs"] = [[name, path] for name, path in self.dirs.managed]
+        return payload
 
     @classmethod
     def from_json(cls, data: object) -> Record:
@@ -188,16 +191,25 @@ class Record:
             manifest_raw = data["manifest"]
             if not isinstance(manifest_raw, Mapping):
                 raise TypeError("manifest must be a mapping")
+            managed_raw = data.get("managed_dirs")
+            if isinstance(managed_raw, list) and managed_raw:
+                managed = [(str(item[0]), str(item[1])) for item in managed_raw]
+                dirs = Dirs.from_managed(str(data["deploy_dir"]), managed)
+            elif isinstance(managed_raw, Mapping) and managed_raw:
+                managed = [(str(k), str(v)) for k, v in managed_raw.items()]
+                dirs = Dirs.from_managed(str(data["deploy_dir"]), managed)
+            else:
+                dirs = Dirs(str(data["deploy_dir"]), str(data["appdata_dir"]))
             return cls(
                 str(data["applied_at"]),
-                Dirs(str(data["deploy_dir"]), str(data["appdata_dir"])),
+                dirs,
                 tuple(Stack(str(name), tuple(files)) for name, files in stacks_raw.items()),
                 {str(k): str(v) for k, v in manifest_raw.items()},
                 str(data["commit"]),
                 str(data["tag"]),
                 str(data["node"]),
             )
-        except (KeyError, TypeError, AttributeError) as exc:
+        except (KeyError, TypeError, AttributeError, IndexError) as exc:
             raise ComposeError(f"invalid {RECORD}: {exc}") from exc
 
 
@@ -702,7 +714,7 @@ def _collect_baseline(
         )
         resolved = [(then.state.stacks[name], config) for name, config in then.configs.items()]
         view.recorded = reduce_stacks(
-            node, resolved, applied.info.dirs.appdata_dir, running=applied.info.stacks_up
+            node, resolved, applied.info.dirs, running=applied.info.stacks_up
         )
     except (RepoError, ComposeError, EnvError, OSError) as exc:
         result.errors.append(f"{node}: cannot rebuild {applied.tag}: {exc}")
@@ -924,7 +936,7 @@ def current_state(
     return reduce_stacks(
         node,
         resolved,
-        dirs.appdata_dir,
+        dirs,
         running=projects.keys(),
         deploy_dir=dirs.deploy_dir,
         files=manifest(folder),

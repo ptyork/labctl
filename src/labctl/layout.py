@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath
 
-from labctl.state import is_volume, volume_name
+from labctl.state import Dirs, is_volume, key_root_and_rel, split_data_key, volume_name
 
 # Reserved for labctl at the top of DEPLOY_DIR and of APPDATA_DIR.
 LABCTL_DIR = ".labctl"
@@ -35,11 +35,18 @@ LOCK = ".labctl-lock"
 HOME_POINTER = ".labctl-home"
 
 
-def archive_path(root: str, key: str) -> str:
-    """Where data is archived: <key> in <root>'s archive, a volume as volume-<name> (the executor
-    appends -<timestamp>)."""
-    return str(PurePosixPath(root) / ARCHIVE_DIR / archive_name(key))
+def archive_path(root: str | Dirs, key: str) -> str:
+    """Where data is archived: <rel> in <root>'s archive, a volume as volume-<name> in primary_root
+    (the executor appends -<timestamp>)."""
+    if is_volume(key):
+        base = root.primary_root if isinstance(root, Dirs) else root
+        return str(PurePosixPath(base) / ARCHIVE_DIR / archive_name(key))
+    base, rel = key_root_and_rel(root, key)
+    return str(PurePosixPath(base) / ARCHIVE_DIR / rel)
 
 
 def archive_name(key: str) -> str:
-    return f"volume-{volume_name(key)}" if is_volume(key) else key
+    if is_volume(key):
+        return f"volume-{volume_name(key)}"
+    _, rel = split_data_key(key)
+    return rel

@@ -33,7 +33,16 @@ from labctl.layout import archive_path
 from labctl.moves import DATA, VOLUME, Move, move_paths, where_now
 from labctl.planner import Add, Migrate, Operation, Remove, Restore, Update
 from labctl.remote import Remote, RemoteError, execute, node_remote
-from labctl.state import NodeState, data_spec, is_volume, key_label, volume_key, volume_name
+from labctl.state import (
+    NodeState,
+    data_spec,
+    is_volume,
+    key_label,
+    key_root_and_rel,
+    under,
+    volume_key,
+    volume_name,
+)
 from labctl.text import human_size
 
 logger = logging.getLogger(__name__)
@@ -174,7 +183,7 @@ def check_paths(
         if is_volume(key):
             volumes.setdefault(node, set()).add(key)
         else:
-            want(node, data_spec(desired[node].dirs.appdata_dir, key), "S")
+            want(node, data_spec(desired[node].dirs, key), "S")
 
     for move, source, target in move_paths(moves):
         if move.carried:
@@ -325,18 +334,44 @@ def space_needed(
         match op:
             case Migrate(_, source, target, _, added):
                 label = ", ".join(added)
-                root = desired[target].dirs.appdata_dir
-                paths = migrate_source_paths(op, desired, recorded)
-                for path in paths:
-                    if not any(other != path and path.startswith(other + "/") for other in paths):
-                        add(target, root, _size(planned, source, path), label)
+                names = dict(op.renamed)
+                target_dirs = desired[target].dirs
+                source_dirs = desired[source].dirs
+                state = recorded.get(source)
+                path_roots: list[tuple[str, str]] = []
+                if state is not None:
+                    seen_src: set[str] = set()
+                    for service in op.removed:
+                        if service not in state.services:
+                            continue
+                        for dst_key in state.services[service].data_paths:
+                            src_key = names.get(dst_key, dst_key)
+                            src_path = data_spec(source_dirs, src_key)
+                            if src_path in seen_src:
+                                continue
+                            seen_src.add(src_path)
+                            dst_root, _ = key_root_and_rel(target_dirs, dst_key)
+                            path_roots.append((src_path, dst_root))
+                all_paths = [p for p, _ in path_roots]
+                for path, dst_root in path_roots:
+                    if not any(
+                        other != path and path.startswith(other + "/") for other in all_paths
+                    ):
+                        add(target, dst_root, _size(planned, source, path), label)
                 for key in op.source_data:
                     if is_volume(key):
                         add(target, DOCKER, _size(planned, source, key), label)
             case Restore(service, node, source, entries=entries, size=size):
                 volume = any(is_volume(key) for _, key in entries)
                 if source != node or volume:
-                    add(node, DOCKER if volume else desired[node].dirs.appdata_dir, size, service)
+                    dest_root = (
+                        DOCKER
+                        if volume
+                        else key_root_and_rel(desired[node].dirs, entries[0][1])[0]
+                        if entries
+                        else desired[node].dirs.primary_root
+                    )
+                    add(node, dest_root, size, service)
             case _:
                 pass
     for move, source, target in move_paths(moves):
@@ -344,9 +379,10 @@ def space_needed(
             continue
         label = ", ".join(move.services) or f"{move.kind} {move.old} → {move.new}"
         if move.kind == VOLUME:
-            root = desired[move.node].dirs.appdata_dir
-            size = _size(results, move.node, data_spec(root, move.old))
-            add(move.node, DOCKER if is_volume(move.new) else root, size, label)
+            dirs = desired[move.node].dirs
+            size = _size(results, move.node, data_spec(dirs, move.old))
+            dest = DOCKER if is_volume(move.new) else key_root_and_rel(dirs, move.new)[0]
+            add(move.node, dest, size, label)
             continue
         src = results.get(move.node, {}).get(source)
         dst = results.get(move.node, {}).get(target)
@@ -417,8 +453,8 @@ def _move_findings(
         if move.carried:
             continue
         if move.kind == VOLUME:
-            root = desired[move.node].dirs.appdata_dir
-            source, target = data_spec(root, move.old), data_spec(root, move.new)
+            dirs = desired[move.node].dirs
+            source, target = data_spec(dirs, move.old), data_spec(dirs, move.new)
             src = results.get(move.node, {}).get(source)
             dst = results.get(move.node, {}).get(target)
             label = ", ".join(move.services)
@@ -442,7 +478,7 @@ def _move_findings(
                         move.node,
                         label,
                         f"{key_label(move.new)} already has data ({describe(dst)}); it will be "
-                        f"archived to {archive_path(root, move.new)}-<timestamp> before the copy",
+                        f"archived to {archive_path(dirs, move.new)}-<timestamp> before the copy",
                     )
                 )
             continue
@@ -468,8 +504,8 @@ def _move_findings(
                 )
             )
         elif dst.has_data and move.kind == DATA:
-            # Archived inside the (post-move) APPDATA_DIR the rename runs in.
-            archived = archive_path(move.target.removesuffix("/" + move.new), move.new)
+            # Archived inside the (post-move) managed root the rename lands in.
+            archived = archive_path(desired[move.node].dirs, move.new)
             found.append(
                 _stale(
                     replace_stale,
@@ -479,7 +515,7 @@ def _move_findings(
                     f"{archived}-<timestamp> before the move",
                 )
             )
-        elif dst.has_data:
+        elif dst.has_data and not under(source, target):
             found.append(
                 Finding(
                     Level.BLOCK,
@@ -703,7 +739,7 @@ def _findings_for(
                             service,
                             f"{key_label(key)} already exists on the target ({describe(p)}); it "
                             f"will be archived to "
-                            f"{archive_path(desired[target].dirs.appdata_dir, key)}-<timestamp> "
+                            f"{archive_path(desired[target].dirs, key)}-<timestamp> "
                             "before the copy",
                         )
                     )
@@ -744,9 +780,9 @@ def _findings_for(
                         )
                     )
         case Restore(service, node, entries=entries):
-            root = desired[node].dirs.appdata_dir
+            dirs = desired[node].dirs
             for _, key in entries:
-                p = info(node, data_spec(root, key))
+                p = info(node, data_spec(dirs, key))
                 if p and p.has_data:
                     found.append(
                         _stale(
@@ -754,7 +790,7 @@ def _findings_for(
                             node,
                             service,
                             f"{key_label(key)} already has data ({describe(p)}); it will be "
-                            f"archived to {archive_path(root, key)}-<timestamp> before the "
+                            f"archived to {archive_path(dirs, key)}-<timestamp> before the "
                             f"restore (or --fresh {service} uses it as it is)",
                         )
                     )
@@ -785,8 +821,12 @@ def describe(p: PathInfo) -> str:
 
 
 def _archive_prefix(desired: Desired, path: str) -> str:
-    root = desired.dirs.appdata_dir
-    return archive_path(root, str(PurePosixPath(path).relative_to(root)))
+    target = PurePosixPath(path)
+    for root in desired.dirs.root_paths:
+        if target.is_relative_to(root):
+            return archive_path(root, str(target.relative_to(root)))
+    root = desired.dirs.primary_root
+    return archive_path(root, str(target.relative_to(root)))
 
 
 def _binds(desired: Desired, service: str) -> list[str]:
@@ -799,8 +839,12 @@ def _binds(desired: Desired, service: str) -> list[str]:
 
 
 def _outside_root(desired: Desired, service: str) -> list[str]:
-    root = desired.dirs.appdata_dir
-    return [s for s in _binds(desired, service) if not PurePosixPath(s).is_relative_to(root)]
+    roots = desired.dirs.root_paths
+    return [
+        s
+        for s in _binds(desired, service)
+        if not any(PurePosixPath(s).is_relative_to(root) for root in roots)
+    ]
 
 
 def _volume_keys(desired: Desired, service: str) -> list[str]:
@@ -809,25 +853,24 @@ def _volume_keys(desired: Desired, service: str) -> list[str]:
 
 
 def _data_paths(desired: Desired, service: str) -> list[str]:
-    root = PurePosixPath(desired.dirs.appdata_dir)
     found = desired.state.services.get(service)
-    return [str(root / rel) for rel in found.data_paths] if found else []
+    return [data_spec(desired.dirs, key) for key in found.data_paths] if found else []
 
 
 def migrate_source_paths(
     op: Migrate, desired: Mapping[str, Desired], recorded: Mapping[str, NodeState | None]
 ) -> list[str]:
     """What a migrate copies: the leaving services' data paths, under the source's own names, in
-    its post-move layout (the desired root)."""
+    its post-move layout (the desired roots)."""
     state = recorded.get(op.source)
     if state is None or op.source not in desired:
         return []
     names = dict(op.renamed)
-    root = PurePosixPath(desired[op.source].dirs.appdata_dir)
+    dirs = desired[op.source].dirs
     keys = dict.fromkeys(
         data_path
         for service in op.removed
         if service in state.services
         for data_path in state.services[service].data_paths
     )
-    return [str(root / names.get(key, key)) for key in keys]
+    return [data_spec(dirs, names.get(key, key)) for key in keys]

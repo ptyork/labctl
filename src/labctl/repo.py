@@ -125,6 +125,9 @@ def tag_name(node: str, stamp: str) -> str:
 
 
 def tag_message(node: str, info: TagInfo) -> str:
+    managed_lines = ""
+    if info.dirs.managed and not info.dirs.is_default_single:
+        managed_lines = "".join(f"Managed-Dir: {name}={path}\n" for name, path in info.dirs.managed)
     return (
         f"labctl apply: {node}\n\n"
         f"Applied-At: {info.applied_at}\n"
@@ -133,6 +136,7 @@ def tag_message(node: str, info: TagInfo) -> str:
         f"Stacks-Up: {' '.join(info.stacks_up)}\n"
         f"Deploy-Dir: {info.dirs.deploy_dir}\n"
         f"Appdata-Dir: {info.dirs.appdata_dir}\n"
+        + managed_lines
         + (f"Host-IP: {info.host_ip}\n" if info.host_ip else "")
         + ("Retired: yes\n" if info.retired else "")
     )
@@ -140,17 +144,29 @@ def tag_message(node: str, info: TagInfo) -> str:
 
 def parse_tag_message(text: str) -> TagInfo | None:
     fields: dict[str, str] = {}
+    managed: list[tuple[str, str]] = []
     for line in text.splitlines():
         key, sep, value = line.partition(":")
         if sep and key and " " not in key:
-            fields[key] = value.strip()
+            stripped = value.strip()
+            if key == "Managed-Dir":
+                name, eq, path = stripped.partition("=")
+                if eq and name.strip() and path.strip():
+                    managed.append((name.strip(), path.strip()))
+            else:
+                fields[key] = stripped
     try:
+        dirs = (
+            Dirs.from_managed(fields["Deploy-Dir"], managed)
+            if managed
+            else Dirs(fields["Deploy-Dir"], fields["Appdata-Dir"])
+        )
         return TagInfo(
             fields["Applied-At"],
             fields.get("Applied-By", ""),
             fields.get("Labctl", ""),
             tuple(fields.get("Stacks-Up", "").split()),
-            Dirs(fields["Deploy-Dir"], fields["Appdata-Dir"]),
+            dirs,
             fields.get("Host-IP", ""),
             fields.get("Retired") == "yes",
         )

@@ -24,9 +24,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import permutations
 from pathlib import PurePosixPath
 
-from labctl.state import Dirs, NodeState, Service, is_volume, overlaps, under
+from labctl.state import Dirs, NodeState, Service, is_volume, key_root_and_rel, overlaps, under
 
 HOME, APPDATA, DATA, VOLUME = "DEPLOY_DIR", "APPDATA_DIR", "data", "volume"
 
@@ -157,12 +158,29 @@ def plan_moves(
             notices += uneven_renames(
                 node, new_key, have.services[old_key], desired[node].services[new_key]
             )
+        old_dirs = recorded_dirs.get(node)
         for old, new, services in renames:
             if is_volume(old) or is_volume(new):
                 moves.append(Move(node, VOLUME, old, new, old, new, services))
                 continue
-            root = PurePosixPath(new_dirs.appdata_dir)
-            moves.append(Move(node, DATA, old, new, str(root / old), str(root / new), services))
+            src_dirs = new_dirs
+            src_base, src_rel = key_root_and_rel(src_dirs, old)
+            if old_dirs is not None:
+                old_var = old.split(":", 1)[0] if ":" in old else ""
+                if old_var and old_var not in dict(new_dirs.roots):
+                    src_base, src_rel = key_root_and_rel(old_dirs, old)
+            dst_base, dst_rel = key_root_and_rel(new_dirs, new)
+            moves.append(
+                Move(
+                    node,
+                    DATA,
+                    old,
+                    new,
+                    str(PurePosixPath(src_base) / src_rel),
+                    str(PurePosixPath(dst_base) / dst_rel),
+                    services,
+                )
+            )
         if renames:
             rewritten[node] = _rewrite(have, {old: new for old, new, _ in renames})
 
@@ -189,20 +207,26 @@ def plan_moves(
 def root_moves(node: str, old: Dirs, new: Dirs) -> tuple[list[Move], MoveConflict | None]:
     """Order the root moves so no move carries a directory already put in place.
 
-    Both roots take part even when unchanged: an unchanged APPDATA_DIR inside a moving
-    DEPLOY_DIR gets carried along and has to be moved back.
+    DEPLOY_DIR and every outermost managed root present on both sides take part even when
+    unchanged: an unchanged root inside a moving one gets carried along and has to be moved back.
     """
-    if old == new:
+    if old.deploy_dir == new.deploy_dir and old.roots == new.roots:
         return [], None
-    wanted = [(HOME, old.deploy_dir, new.deploy_dir), (APPDATA, old.appdata_dir, new.appdata_dir)]
-    for order in (wanted, wanted[::-1]):
-        result = _simulate(node, order)
+    new_roots = dict(new.roots)
+    wanted: list[tuple[str, str, str]] = [(HOME, old.deploy_dir, new.deploy_dir)]
+    for var, old_path in old.roots:
+        if var in new_roots:
+            wanted.append((var, old_path, new_roots[var]))
+    if all(o == n for _, o, n in wanted):
+        return [], None
+    for order in permutations(wanted):
+        result = _simulate(node, list(order))
         if result is not None:
             return result, None
+    moved_desc = " and ".join(f"{kind} {o} → {n}" for kind, o, n in wanted if o != n)
     return [], MoveConflict(
         node,
-        f"DEPLOY_DIR {old.deploy_dir} → {new.deploy_dir} and APPDATA_DIR {old.appdata_dir} → "
-        f"{new.appdata_dir} cannot be moved without one carrying the other; move one per apply",
+        f"{moved_desc} cannot be moved without one carrying the other; move one per apply",
     )
 
 

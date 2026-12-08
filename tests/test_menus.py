@@ -68,18 +68,18 @@ def test_secrets_edit_change_and_remove(
     secrets = Secrets(global_={"A": "first-value", "B": "x"})
     secrets.save(path)
     press.keys = [
-        *["DOWN_ARROW", "ENTER", *["BACKSPACE"] * 5, *"one", "ENTER"],  # A -> first-one
-        *["DOWN_ARROW", "ENTER", "BACKSPACE", "ENTER"],  # clear B -> removed
+        *["ENTER", *["BACKSPACE"] * 5, *"one", "ENTER"],  # edit A -> first-one
+        *["DOWN_ARROW", "d", "LEFT_ARROW", "ENTER"],  # delete B -> confirm Yes (default No -> Left)
         "ESC",
     ]
     shown: list[str] = []
-    choose = menu.choose
+    choose_action = menu.choose_action
 
-    def spy(title: str, options: Sequence[str], selected: int = 0, header: str = "") -> int | None:
+    def spy(title: str, options: Sequence[str], **kwargs: object) -> tuple[str | None, int | None]:
         shown.extend(options)
-        return choose(title, options, selected, header)
+        return choose_action(title, options, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(menu, "choose", spy)
+    monkeypatch.setattr(menu, "choose_action", spy)
     run("secrets", "edit")
     assert Secrets.load(path).global_ == {"A": "first-one"}
     assert any("first-value" in option for option in shown)  # values are shown
@@ -87,7 +87,7 @@ def test_secrets_edit_change_and_remove(
 
 def test_secrets_edit_add_node_override(press: Keys, tmp_path: Path) -> None:
     press.keys = [
-        *["ENTER", *"TOKEN", "ENTER"],  # name
+        *["a", *"TOKEN", "ENTER"],  # hotkey 'a' -> name
         *["DOWN_ARROW", "DOWN_ARROW", "ENTER"],  # scope: global, cirdan, frodo
         *"s3cret",
         "ENTER",
@@ -95,3 +95,38 @@ def test_secrets_edit_add_node_override(press: Keys, tmp_path: Path) -> None:
     ]
     run("secrets", "edit")
     assert Secrets.load(tmp_path / "secrets.toml").nodes == {"frodo": {"TOKEN": "s3cret"}}
+
+
+def test_settings_edit_managed_dirs_add_and_delete(press: Keys, tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "nodes" / "_shared").mkdir(parents=True)
+    (repo / "nodes" / "cirdan").mkdir(parents=True)
+    (repo / "nodes" / "cirdan" / "docker-compose.yml").write_text("services: {}\n")
+    (repo / ".git").mkdir()
+    write_config(tmp_path / "labctl.toml", {"lab_config": str(repo)})
+    # Settings rows: lab_config (0), helper_image (1), managed_dirs (2) -> open -> add DB_DIR.
+    press.keys = [
+        "DOWN_ARROW",
+        "DOWN_ARROW",
+        "ENTER",
+        *["a", *"DB_DIR", "ENTER"],
+        "ESC",
+        "ESC",
+    ]
+    run("settings", "edit")
+    from labctl.settings import read_managed_dirs
+
+    assert read_managed_dirs(repo / "nodes") == ("APPDATA_DIR", "DB_DIR")
+
+    # Open managed_dirs again and delete DB_DIR (highlighted at index 1).
+    press.keys = [
+        "DOWN_ARROW",
+        "DOWN_ARROW",
+        "ENTER",
+        "DOWN_ARROW",
+        "d",
+        "ESC",
+        "ESC",
+    ]
+    run("settings", "edit")
+    assert read_managed_dirs(repo / "nodes") == ("APPDATA_DIR",)

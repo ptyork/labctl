@@ -451,21 +451,53 @@ def suggest_appdata_dir(
 ) -> str:
     """The APPDATA_DIR to offer: where the node's containers keep their data, else what most
     nodes use, else appdata in DEPLOY_DIR."""
-    return (
-        (offer_appdata_dir(host.containers, deploy_dir) if host else "")
-        or _usual(nodes_dir, others, APPDATA)
-        or f"${DEPLOY}/appdata"
-    )
+    return suggest_managed_dir(nodes_dir, others, host, deploy_dir, APPDATA, is_primary=True)
 
 
-def dir_problem(var: str, value: str) -> str | None:
-    """Why ``value`` cannot be the node's DEPLOY_DIR or APPDATA_DIR (``var``), or None."""
-    allow_deploy = var == APPDATA
-    if value.startswith("/") or (allow_deploy and value.startswith(f"${DEPLOY}/")):
+def suggest_managed_dir(
+    nodes_dir: Path,
+    others: Sequence[str],
+    host: Host | None,
+    deploy_dir: str,
+    var: str,
+    *,
+    is_primary: bool = False,
+    shared_default: str = "",
+) -> str:
+    """The path to offer for managed dir ``var``."""
+    if shared_default:
+        return shared_default
+    if is_primary:
+        return (
+            (offer_appdata_dir(host.containers, deploy_dir) if host else "")
+            or _usual(nodes_dir, others, var)
+            or f"${DEPLOY}/appdata"
+        )
+    return _usual(nodes_dir, others, var)
+
+
+def dir_problem(var: str, value: str, *, refs: Sequence[str] = ()) -> str | None:
+    """Why ``value`` cannot be the node's DEPLOY_DIR or a managed dir (``var``), or None."""
+    if var == DEPLOY:
+        return None if value.startswith("/") else "must be an absolute path on the node"
+    if value.startswith("/") or value.startswith(f"${DEPLOY}/"):
         return None
-    return "must be an absolute path on the node" + (
-        f" (or start with ${DEPLOY}/)" if allow_deploy else ""
-    )
+    for ref in refs:
+        if value == f"${ref}" or value.startswith(f"${ref}/"):
+            return None
+    allowed = [f"${DEPLOY}/...", *(f"${r}" for r in refs)]
+    return f"must be an absolute path on the node (or start with {', '.join(allowed)})"
+
+
+def _expand_dir_value(value: str, resolved: Mapping[str, str]) -> str:
+    """Expand a leading $VAR or $VAR/... against already-resolved dir paths."""
+    if not value.startswith("$"):
+        return value
+    head, sep, tail = value[1:].partition("/")
+    base = resolved.get(head)
+    if not base:
+        return value
+    return base.rstrip("/") + "/" + tail if sep else base
 
 
 @dataclass(frozen=True)
@@ -496,52 +528,36 @@ def add_node(
     others: Sequence[str],
     ask_secrets: Callable[[Sequence[str]], list[str]] | None = None,
     ssh_user: str = "",
+    managed_dirs: Mapping[str, str] | None = None,
 ) -> Added:
     """
     Write nodes/NAME: node.env with its dirs, and the stacks the node runs (else an empty compose
     file whose project name follows the other nodes'). Nothing is committed.
-
-    Args:
-        settings (Settings):
-            labctl's settings.
-        name (str):
-            The node.
-        deploy_dir (str):
-            Its DEPLOY_DIR.
-        appdata_dir (str):
-            Its APPDATA_DIR, as it goes into node.env (may start with $DEPLOY_DIR/).
-        host (Host | None):
-            What the node runs, to import its stacks; None to start it empty.
-        others (Sequence[str]):
-            The lab config's other nodes.
-        ask_secrets (Callable[[Sequence[str]], list[str]] | None):
-            Given the imported .env keys that look like secrets, returns those to keep in
-            secrets.toml; None keeps them all in node.env.
-        ssh_user (str):
-            The node's ssh user, written to node.toml as ssh_user ("": none, ~/.ssh/config's).
-
-    Returns:
-        Added:
-            What was written, and what was left out.
-
-    Raises:
-        ComposeError:
-            The dirs cannot be used, or the node's stacks cannot be resolved.
-        RemoteError:
-            The node could not be read.
     """
-    for var, value in ((DEPLOY, deploy_dir), (APPDATA, appdata_dir)):
-        problem = dir_problem(var, value)
+    nodes_dir = settings.nodes_dir
+    shared, _ = read_sources(nodes_dir, name)
+    known = {key: value for values in shared for key, value in values.items()}
+
+    managed_values: dict[str, str] = (
+        dict(managed_dirs) if managed_dirs is not None else {APPDATA: appdata_dir}
+    )
+    problem = dir_problem(DEPLOY, deploy_dir)
+    if problem:
+        raise ComposeError(f"{DEPLOY}: {problem}")
+    resolved_paths: dict[str, str] = {DEPLOY: deploy_dir}
+    prior_refs: list[str] = []
+    for var, value in managed_values.items():
+        problem = dir_problem(var, value, refs=prior_refs)
         if problem:
             raise ComposeError(f"{var}: {problem}")
-    prefix = f"${DEPLOY}/"
-    appdata_path = (
-        deploy_dir.rstrip("/") + "/" + appdata_dir[len(prefix) :]
-        if appdata_dir.startswith(prefix)
-        else appdata_dir
-    )
-    check_dirs(name, deploy_dir, appdata_path)
-    nodes_dir = settings.nodes_dir
+        expanded = _expand_dir_value(value, resolved_paths)
+        check_dirs(name, deploy_dir, expanded, var)
+        resolved_paths[var] = expanded
+        prior_refs.append(var)
+
+    data_skip: set[str] = set()
+    for var in managed_values:
+        data_skip.update(_data_names(deploy_dir, resolved_paths[var]))
 
     with tempfile.TemporaryDirectory(prefix="labctl-add-") as tmp:
         imported = None
@@ -551,7 +567,7 @@ def add_node(
                 node_remote(name),
                 host,
                 deploy_dir,
-                _data_names(deploy_dir, appdata_path),
+                sorted(data_skip),
                 Path(tmp) / "node",
             )
         if imported is not None:
@@ -560,18 +576,22 @@ def add_node(
         env = dict(imported.env) if imported is not None and stacks else {}
         looks = [key for key, value in env.items() if value and SECRET_NAME.search(key)]
         secret = ask_secrets(looks) if ask_secrets else []
+        written_vars: dict[str, str] = {DEPLOY: deploy_dir}
+        for var, value in managed_values.items():
+            # Omit values already identically inherited from nodes/_shared/*.env.
+            if known.get(var) != value:
+                written_vars[var] = value
         _write_folder(
             nodes_dir,
             others,
             name,
-            {DEPLOY: deploy_dir, APPDATA: appdata_dir},
+            written_vars,
             imported if stacks else None,
         )
         if ssh_user:
             write_node_config(nodes_dir, name, NodeConfig(ssh_user=ssh_user))
-    shared, _ = read_sources(nodes_dir, name)
-    known = {key: value for values in shared for key, value in values.items()}
-    lines = env_lines(env, known, secret, REQUIRED_VARS)
+    skip_keys = (DEPLOY, *managed_values.keys())
+    lines = env_lines(env, known, secret, skip_keys)
     if lines:
         with node_env_file(nodes_dir, name).open("a", encoding="utf-8") as out:
             out.write("\n" + "".join(f"{line}\n" for line in lines))

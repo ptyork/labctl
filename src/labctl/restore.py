@@ -24,7 +24,7 @@ from pathlib import PurePosixPath
 from labctl.layout import ARCHIVE_DIR
 from labctl.planner import Add, Plan, Restore
 from labctl.remote import Remote, RemoteError
-from labctl.state import NodeState, is_volume, service_name, under
+from labctl.state import NodeState, is_volume, service_name, split_data_key, under
 from labctl.text import human_size, plural
 
 # $1: APPDATA_DIR. Each sidecar whose entry is still there: entry, size, then the JSON on one line.
@@ -77,13 +77,15 @@ class Copy:
         return f"{self.source}'s archive {self.stamp} ({self.reason} {at}{size})"
 
 
-def find_archives(roots: Mapping[str, str], remote: Callable[[str], Remote]) -> list[Archived]:
+def find_archives(
+    roots: Mapping[str, str | Sequence[str]], remote: Callable[[str], Remote]
+) -> list[Archived]:
     """
     Every described archive entry on the nodes (read-only).
 
     Args:
-        roots (Mapping[str, str]):
-            Each node's APPDATA_DIR, by node.
+        roots (Mapping[str, str | Sequence[str]]):
+            Each node's managed root(s), by node.
         remote (Callable[[str], Remote]):
             The node's shell, by node name.
 
@@ -93,12 +95,14 @@ def find_archives(roots: Mapping[str, str], remote: Callable[[str], Remote]) -> 
             not offered.
     """
     found: list[Archived] = []
-    for node, root in sorted(roots.items()):
-        try:
-            output = remote(node).run_script(_LIST, root)
-        except RemoteError:
-            continue
-        found += parse_archives(node, root, output)
+    for node, raw_roots in sorted(roots.items()):
+        root_list = (raw_roots,) if isinstance(raw_roots, str) else tuple(dict.fromkeys(raw_roots))
+        for root in root_list:
+            try:
+                output = remote(node).run_script(_LIST, root)
+            except RemoteError:
+                break
+            found += parse_archives(node, root, output)
     return found
 
 
@@ -192,10 +196,14 @@ def restored_key(entry_key: str, mount_key: str, wanted: str) -> str | None:
         return wanted
     if is_volume(entry_key) or is_volume(wanted) or not under(mount_key, entry_key):
         return None
-    inner = str(PurePosixPath(mount_key).relative_to(entry_key))
-    if wanted == inner or not wanted.endswith("/" + inner):
+    _, entry_rel = split_data_key(entry_key)
+    _, mount_rel = split_data_key(mount_key)
+    want_var, want_rel = split_data_key(wanted)
+    inner = str(PurePosixPath(mount_rel).relative_to(entry_rel))
+    if want_rel == inner or not want_rel.endswith("/" + inner):
         return None  # the layout inside it changed: nothing to map it to
-    return wanted.removesuffix("/" + inner)
+    base = want_rel.removesuffix("/" + inner)
+    return f"{want_var}:{base}" if want_var else base
 
 
 # Asked in a terminal: the copy to restore, or None to start fresh.

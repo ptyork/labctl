@@ -14,7 +14,16 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from labctl.layout import LABCTL_DIR
-from labctl.state import Network, NodeState, Service, Stack, Volume, volume_key
+from labctl.state import (
+    Dirs,
+    Network,
+    NodeState,
+    Service,
+    Stack,
+    Volume,
+    make_data_key,
+    volume_key,
+)
 
 
 class ComposeError(Exception):
@@ -24,7 +33,7 @@ class ComposeError(Exception):
 def reduce_stacks(
     node: str,
     resolved: Sequence[tuple[Stack, Mapping[str, Any]]],
-    appdata_dir: str,
+    appdata_dir: str | Dirs,
     running: Collection[str] | None = None,
     deploy_dir: str = "",
     files: Mapping[str, str] | None = None,
@@ -101,7 +110,7 @@ def _same_service_running(
 def reduce_config(
     node: str,
     config: Mapping[str, Any],
-    appdata_dir: str,
+    appdata_dir: str | Dirs,
     stack: Stack | None = None,
     deploy_dir: str = "",
     files: Mapping[str, str] | None = None,
@@ -132,7 +141,12 @@ def reduce_config(
     """
     stack = stack or Stack(str(config.get("name", "")), ())
     resolved: Mapping[str, Any] = config.get("services") or {}
-    root = PurePosixPath(appdata_dir)
+    if isinstance(appdata_dir, Dirs):
+        roots = appdata_dir.roots
+        primary_var = appdata_dir.primary_root_var
+    else:
+        roots = (("APPDATA_DIR", appdata_dir),)
+        primary_var = "APPDATA_DIR"
     declared: Mapping[str, Any] = config.get("volumes") or {}
 
     services: list[Service] = []
@@ -172,7 +186,7 @@ def reduce_config(
                     continue
                 kind, source = "bind", device
             if kind == "bind":
-                relative = _data_path(PurePosixPath(source), root, f"{node}: {name}")
+                relative = _data_key(PurePosixPath(source), roots, primary_var, f"{node}: {name}")
                 if relative is None:
                     continue
                 if relative not in data_paths:
@@ -366,17 +380,23 @@ def fingerprint(value: object) -> str:
     return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
-def _data_path(source: PurePosixPath, root: PurePosixPath, label: str) -> str | None:
-    """A bind source as a data path relative to APPDATA_DIR, or None when outside it. ``label``
-    (NODE: SERVICE) starts the error."""
-    if source == root:
-        raise ComposeError(
-            f"{label}: mounts APPDATA_DIR '{root}' itself; moving it would copy every "
-            "service's data"
-        )
-    if not source.is_relative_to(root):
-        return None
-    relative = source.relative_to(root)
-    if relative.parts[0] == LABCTL_DIR:
-        raise ComposeError(f"{label}: mounts {source}, but {root}/{LABCTL_DIR}/ is labctl's")
-    return str(relative)
+def _data_key(
+    source: PurePosixPath,
+    roots: tuple[tuple[str, str], ...],
+    primary_var: str,
+    label: str,
+) -> str | None:
+    """A bind source as a data key under one of the outermost managed roots, or None."""
+    for var, raw in roots:
+        root = PurePosixPath(raw)
+        if source == root:
+            raise ComposeError(
+                f"{label}: mounts {var} '{root}' itself; moving it would copy every service's data"
+            )
+        if not source.is_relative_to(root):
+            continue
+        relative = source.relative_to(root)
+        if relative.parts[0] == LABCTL_DIR:
+            raise ComposeError(f"{label}: mounts {source}, but {root}/{LABCTL_DIR}/ is labctl's")
+        return make_data_key(var, str(relative), primary_var)
+    return None

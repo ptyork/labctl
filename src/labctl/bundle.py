@@ -44,7 +44,13 @@ from labctl.envfile import (
 )
 from labctl.hostip import host_ip
 from labctl.remote import Remote, RemoteError, Result, execute, node_remote
-from labctl.settings import NODE_CONFIG, Secrets, Settings
+from labctl.settings import (
+    DEFAULT_MANAGED_DIRS,
+    NODE_CONFIG,
+    Secrets,
+    Settings,
+    read_managed_dirs,
+)
 from labctl.state import Dirs, NodeState, Stack
 
 # Variables labctl itself needs, whether or not a compose file references them.
@@ -98,10 +104,18 @@ class Desired:
     state: NodeState
     files: dict[str, str]  # bundle-relative path -> sha256, .env included
     not_stacks: dict[str, str] = field(default_factory=dict)  # node yml -> why it is not a stack
+    managed_dirs: tuple[str, ...] = DEFAULT_MANAGED_DIRS
 
     @property
     def dirs(self) -> Dirs:
-        return Dirs(self.env.values["DEPLOY_DIR"], self.env.values["APPDATA_DIR"])
+        return Dirs.from_managed(
+            self.env.values["DEPLOY_DIR"],
+            [
+                (name, self.env.values[name])
+                for name in self.managed_dirs
+                if name in self.env.values
+            ],
+        )
 
     @property
     def top_level(self) -> tuple[str, ...]:
@@ -136,10 +150,9 @@ def retired(node: str, dirs: Dirs, workdir: Path, values: Mapping[str, str]) -> 
     """
     bundle = workdir / node / (PurePosixPath(dirs.deploy_dir).name or "docker")
     bundle.mkdir(parents=True)
-    env = CompiledEnv(
-        values={**values, "DEPLOY_DIR": dirs.deploy_dir, "APPDATA_DIR": dirs.appdata_dir}
-    )
-    return Desired(node, bundle, env, {}, NodeState.of(node), {})
+    managed_map = dict(dirs.managed) if dirs.managed else {"APPDATA_DIR": dirs.appdata_dir}
+    env = CompiledEnv(values={**values, "DEPLOY_DIR": dirs.deploy_dir, **managed_map})
+    return Desired(node, bundle, env, {}, NodeState.of(node), {}, managed_dirs=tuple(managed_map))
 
 
 @dataclass(frozen=True)
@@ -255,13 +268,15 @@ def resolve_desired(
             continue
         kept.extend(group)
 
+    managed_dirs = read_managed_dirs(nodes_dir)
+    required_vars = ("DEPLOY_DIR", *managed_dirs)
     shared, node_vars = read_sources(nodes_dir, node)
     env = compile_env(
         node,
         shared,
         node_vars,
         secrets,
-        [*sorted(referenced), *REQUIRED_VARS],
+        [*sorted(referenced), *required_vars],
         None if baseline else prompt,
         SUGGESTIONS,
         host_ip=(lambda: address or PLACEHOLDER_PREFIX + HOST_IP)
@@ -276,10 +291,11 @@ def resolve_desired(
             secrets.table(None if is_global else node)[key] = value
         secrets.save(settings.secrets_file)
 
-    for name in REQUIRED_VARS:
+    for name in required_vars:
         if name not in env.placeholders and not env.values[name].startswith("/"):
             raise ComposeError(f"{node}: {name} must be an absolute path, got '{env.values[name]}'")
-    check_dirs(node, env.values["DEPLOY_DIR"], env.values["APPDATA_DIR"])
+    for name in managed_dirs:
+        check_dirs(node, env.values["DEPLOY_DIR"], env.values[name], name)
 
     # A stack file without `name:` takes its folder's name: on the node that is DEPLOY_DIR's, so
     # the bundle folder gets the same name.
@@ -310,23 +326,24 @@ def resolve_desired(
         raise ComposeError(f"{node}: compose file(s) failed to resolve:\n{details}")
     resolved = resolve_stacks(location, stacks, home)
     bundle_files = manifest(bundle)
-    state = reduce_stacks(
-        node, resolved, env.values["APPDATA_DIR"], deploy_dir=home, files=bundle_files
-    )
+    dirs = Dirs.from_managed(home, [(name, env.values[name]) for name in managed_dirs])
+    state = reduce_stacks(node, resolved, dirs, deploy_dir=home, files=bundle_files)
     configs = {stack.name: config for stack, config in resolved}
-    return Desired(node, bundle, env, configs, state, bundle_files, not_stacks)
+    return Desired(
+        node, bundle, env, configs, state, bundle_files, not_stacks, managed_dirs=managed_dirs
+    )
 
 
-def check_dirs(node: str, deploy_dir: str, appdata_dir: str) -> None:
-    """APPDATA_DIR must be independent of DEPLOY_DIR or inside it. The other way round, DEPLOY_DIR
-    would hold data among the files apply replaces and archives."""
+def check_dirs(node: str, deploy_dir: str, appdata_dir: str, var_name: str = "APPDATA_DIR") -> None:
+    """A managed data dir must be independent of DEPLOY_DIR or inside it. The other way round,
+    DEPLOY_DIR would hold data among the files apply replaces and archives."""
     home, appdata = PurePosixPath(deploy_dir), PurePosixPath(appdata_dir)
     if appdata.is_absolute() and home.is_relative_to(appdata):
         where = "is" if home == appdata else "is inside"
         raise ComposeError(
-            f"{node}: DEPLOY_DIR ({deploy_dir}) {where} APPDATA_DIR ({appdata_dir}); APPDATA_DIR "
-            "must be independent of DEPLOY_DIR or a subdirectory of it (e.g. "
-            "APPDATA_DIR=$DEPLOY_DIR/app_data)"
+            f"{node}: DEPLOY_DIR ({deploy_dir}) {where} {var_name} ({appdata_dir}); {var_name} "
+            f"must be independent of DEPLOY_DIR or a subdirectory of it (e.g. "
+            f"{var_name}=$DEPLOY_DIR/app_data)"
         )
 
 

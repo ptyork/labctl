@@ -6,7 +6,7 @@ message"), a title only names what a chooser chooses, and a header adds context 
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 
 from get_rich import Chooser, Confirm, FileChooser, Input
@@ -38,6 +38,60 @@ def choose(title: str, options: Sequence[str], selected: int = 0, header: str = 
     )
     _, index = control.run()
     return None if index is None else int(index)
+
+
+def choose_action(
+    title: str,
+    options: Sequence[str],
+    *,
+    actions: Mapping[str, str] = {},
+    footer: str = "",
+    selected: int = 0,
+    header: str = "",
+    empty_label: str = "(none)",
+    index_actions: Collection[str] = (),
+) -> tuple[str | None, int | None]:
+    """Chooser with custom action hotkeys.
+
+    Returns ``("select", index)`` on Enter, ``(action_name, index)`` on a bound hotkey (``index``
+    is ``None`` when ``options`` is empty), or ``(None, None)`` on Esc.
+    """
+    empty = not options
+    choices = [f"[dim]{escape(empty_label)}[/]"] if empty else list(options)
+    clamped = 0 if empty else max(0, min(selected, len(choices) - 1))
+    triggered: list[tuple[str, int | None]] = []
+
+    def on_key(key: str, chooser: Chooser) -> str | None:
+        act = actions.get(key)
+        if act is None and len(key) == 1:
+            act = actions.get(key.lower())
+        if act is not None:
+            if empty and act in index_actions:
+                return None
+            idx = None if empty else int(chooser._highlighted_index)
+            triggered.append((act, idx))
+            cancel_keys = chooser.keybindings.get("cancel", ["ESC"])
+            return str(cancel_keys[0]) if cancel_keys else "ESC"
+        if empty and key in chooser.keybindings.get("confirm", []):
+            return None
+        return key
+
+    control = Chooser(
+        choices=choices,
+        selected_index=clamped,
+        console=console,
+        title_text=title,
+        header_text=header or None,
+        footer_text=footer or None,
+        styles=_STYLES,
+        on_key=on_key,
+    )
+    _, index = control.run()
+    if triggered:
+        return triggered[0]
+    if index is None or empty:
+        return None, None
+    return "select", int(index)
 
 
 def confirm(prompt: str, *, default: bool = False, header: str = "") -> bool | None:

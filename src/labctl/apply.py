@@ -85,6 +85,7 @@ from labctl.repo import tag_name
 from labctl.runtime import NodeRuntime
 from labctl.stack import Snapshot, container_changes, not_up_again, ps_rows
 from labctl.state import (
+    Dirs,
     NodeState,
     Scope,
     Service,
@@ -92,6 +93,7 @@ from labctl.state import (
     data_spec,
     is_volume,
     key_label,
+    key_root_and_rel,
     mount_spec,
     service_name,
     under,
@@ -177,6 +179,12 @@ class NodeWork:
     old_external_volumes: frozenset[str] = frozenset()
     # Stacks on this node whose services, networks, volumes, and files are completely unchanged.
     unchanged_stacks: frozenset[str] = frozenset()
+    # Full old Dirs (when multiple managed roots exist; falls back to old_home / old_appdata).
+    old_dirs: Dirs | None = None
+
+    @property
+    def source_dirs(self) -> Dirs:
+        return self.old_dirs or Dirs(self.old_home, self.old_appdata)
 
 
 def _migrate_and_move(node: str, migrates: list[Migrate], moves: tuple[Move, ...]) -> str:
@@ -287,6 +295,7 @@ def node_work(plan: Plan, collected: Collected, scope: Scope) -> list[NodeWork]:
                 trash=trash,
                 old_external_volumes=ext_volumes,
                 unchanged_stacks=unchanged_stacks,
+                old_dirs=old_dirs,
             )
         )
     return work
@@ -601,7 +610,7 @@ class Executor:
 
     ##########################################################################
 
-    def _size_of(self, node: str, root: str, key: str) -> int | None:
+    def _size_of(self, node: str, root: str | Dirs, key: str) -> int | None:
         return self.sizes.get((node, data_spec(root, key)), self.sizes.get((node, key)))
 
     @staticmethod
@@ -699,11 +708,12 @@ class Executor:
     ) -> None:
         source, target = nodes[op.source], nodes[op.target]
         src, dst = by_node[op.source], by_node[op.target]
-        src_root, dst_root = src.old_appdata, dst.desired.dirs.appdata_dir
+        src_dirs, dst_dirs = src.source_dirs, dst.desired.dirs
         to_target = {old: new for new, old in op.renamed}
         pairs = [(key, to_target.get(key, key)) for key in archived_keys(op.source_data)]
-        # Directory to directory: transferred together. A volume on either side: one stream each.
-        keys = [k for k, new in pairs if not is_volume(k) and not is_volume(new)]
+        # Directory to directory: grouped by (src_root, dst_root) so each stays on its own root.
+        # A volume on either side: one stream each.
+        dir_pairs = [(k, new) for k, new in pairs if not is_volume(k) and not is_volume(new)]
         streams = [(k, new) for k, new in pairs if is_volume(k) or is_volume(new)]
         label = f"{self._short_services(op.added)} ({op.source} → {op.target})"
         section = f"migrate {label}"
@@ -715,180 +725,216 @@ class Executor:
             (name, services) for name, services in stacks.items() if name in src.runtime.running
         ]
 
-        keys_size = sum(self._size_of(op.source, src_root, k) or 0 for k in keys)
-        staging = f".labctl/incoming/{op.source}-{self.stamp}-{index}"
-        staged: list[tuple[str, str]] = []  # (name in staging, target key): put in place below
+        # Group directory pairs by (src_root, dst_root) -> [(src_rel, dst_rel, dst_key), ...].
+        batches: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+        for src_key, dst_key in dir_pairs:
+            s_root, s_rel = key_root_and_rel(src_dirs, src_key)
+            d_root, d_rel = key_root_and_rel(dst_dirs, dst_key)
+            batches.setdefault((s_root, d_root), []).append((s_rel, d_rel, dst_key))
+
+        # (dst_root, staging, staged_name, dst_rel, target_key): put in place below.
+        staged: list[tuple[str, str, str, str, str]] = []
+        stagings_used: list[tuple[str, str]] = []
         stopped = False
-        keys_copied = False
+        default_staging = f".labctl/incoming/{op.source}-{self.stamp}-{index}"
 
         # Large migrates: direct rsync with a deterministic staging dir (resumable on interrupt).
         # Archives with reason=="migrated" are reused via parallel CoW reflink on CoW filesystems
         # (ZFS/btrfs/XFS) without mutating the archive; non-CoW filesystems (ext4) stream straight
         # over the network instead of doubling local disk I/O and space. When services are running
         # on source, Pass 1 runs online before stopping and Pass 2 syncs only the delta.
-        if keys and keys_size >= PRECOPY_THRESHOLD:
-            sig = hashlib.sha256(",".join(sorted(keys)).encode()).hexdigest()[:12]
-            sync_staging = f".labctl/incoming/sync-{op.source}-{sig}"
-            key_pairs = [(key, to_target.get(key, key)) for key in keys]
-            with open_direct_rsync(
-                source.remote, src_root, keys, target.remote, dst_root, sync_staging
-            ) as rsync_ch:
-                if rsync_ch is not None:
-                    staging = sync_staging
-                    reuse = target.inspect_archive_reuse(dst_root, staging, key_pairs)
-                    for _, entry, reason in reuse.skipped:
-                        self.steps.info(
-                            section,
-                            f"skipping archive {entry} ({reason}, not migrated)",
-                        )
-                    if reuse.resumed:
-                        self.steps.info(
-                            section,
-                            f"resuming staged transfer ({', '.join(reuse.resumed)})",
-                        )
-                    restored = False
-                    if reuse.reused:
-                        reused_names = ", ".join(dst_k for _, dst_k, _ in reuse.reused)
-                        if reuse.cow:
-                            clone_specs = [(src_k, entry) for src_k, _, entry in reuse.reused]
-                            target.log(f"restore archive ({reused_names})")
-                            with self.steps.step(
-                                section, f"restore archive ({reused_names})"
-                            ) as restore_step:
-                                started = time.monotonic()
-                                cloned = target.clone_archive_parallel(
-                                    dst_root,
-                                    staging,
-                                    clone_specs,
-                                    on_progress=self._clone_progress(restore_step, started),
-                                )
-                                restore_step.result = f"{human_count(cloned)} files (reflink)"
-                            restored = True
-                        else:
+        copied_batches: set[tuple[str, str]] = set()
+        if len(batches) == 1:
+            ((src_root, dst_root), items) = next(iter(batches.items()))
+            src_rels = [s_rel for s_rel, _, _ in items]
+            keys_size = sum(self._size_of(op.source, src_root, r) or 0 for r in src_rels)
+            if keys_size >= PRECOPY_THRESHOLD:
+                sig = hashlib.sha256(",".join(sorted(src_rels)).encode()).hexdigest()[:12]
+                sync_staging = f".labctl/incoming/sync-{op.source}-{sig}"
+                rel_pairs = [(s_rel, d_rel) for s_rel, d_rel, _ in items]
+                with open_direct_rsync(
+                    source.remote, src_root, src_rels, target.remote, dst_root, sync_staging
+                ) as rsync_ch:
+                    if rsync_ch is not None:
+                        stagings_used.append((dst_root, sync_staging))
+                        reuse = target.inspect_archive_reuse(dst_root, sync_staging, rel_pairs)
+                        for _, entry, reason in reuse.skipped:
                             self.steps.info(
                                 section,
-                                f"skipping archive reuse ({reused_names}): "
-                                "filesystem does not support CoW reflinks",
+                                f"skipping archive {entry} ({reason}, not migrated)",
                             )
-                    # When restoring from archive or resuming, transferred bytes will be a fraction
-                    # of total size; leave bytes_total unset so ETA tracks entry progress.
-                    known_total = None if (restored or reuse.resumed) else (keys_size or None)
-                    if running_stacks:
-                        target.log(f"pre-copy {label}")
-                        t0 = rsync_ch.source_epoch()
-                        with self.steps.step(section, "pre-copy") as step:
-                            started = time.monotonic()
-                            pre = rsync_ch.sync(
-                                delete=restored,
-                                whole_file=True,
-                                bytes_total=known_total,
-                                on_progress=self._rsync_progress(step, started, "direct"),
+                        if reuse.resumed:
+                            self.steps.info(
+                                section,
+                                f"resuming staged transfer ({', '.join(reuse.resumed)})",
                             )
-                            step.result = self._sync_summary(pre)
-                        self._stop_migrating(
-                            source, src, running_stacks, undo, section=section, op=op
-                        )
-                        stopped = True
-                        undo.append(
-                            (
-                                f"archive the partial copy on {op.target}",
-                                partial(
-                                    self._archive_if_there,
-                                    target,
-                                    dst_root,
-                                    staging,
-                                    "incoming-failed",
-                                ),
-                            )
-                        )
-                        target.log(f"final sync {label}")
-                        with self.steps.step(section, "final sync") as step:
-                            started = time.monotonic()
-                            delta = rsync_ch.sync(
-                                delete=True,
-                                checksum_since=max(t0 - 2, 0),
-                                on_progress=self._rsync_progress(step, started, "direct delta"),
-                            )
-                            if self.verify_files:
-                                step.update("verifying files")
-                                self._verify_files_match(
-                                    f"migrate {label}",
-                                    op.target,
-                                    lambda: source.checksums(src_root, keys),
-                                    lambda: target.checksums(f"{dst_root}/{staging}", keys),
+                        restored = False
+                        if reuse.reused:
+                            reused_names = ", ".join(dst_k for _, dst_k, _ in reuse.reused)
+                            if reuse.cow:
+                                clone_specs = [(src_k, entry) for src_k, _, entry in reuse.reused]
+                                target.log(f"restore archive ({reused_names})")
+                                with self.steps.step(
+                                    section, f"restore archive ({reused_names})"
+                                ) as restore_step:
+                                    started = time.monotonic()
+                                    cloned = target.clone_archive_parallel(
+                                        dst_root,
+                                        sync_staging,
+                                        clone_specs,
+                                        on_progress=self._clone_progress(restore_step, started),
+                                    )
+                                    restore_step.result = f"{human_count(cloned)} files (reflink)"
+                                restored = True
+                            else:
+                                self.steps.info(
+                                    section,
+                                    f"skipping archive reuse ({reused_names}): "
+                                    "filesystem does not support CoW reflinks",
                                 )
-                            step.result = self._sync_summary(delta, delta=True)
-                    else:
-                        stopped = True
-                        target.log(f"sync {label}")
-                        undo.append(
-                            (
-                                f"archive the partial copy on {op.target}",
-                                partial(
-                                    self._archive_if_there,
-                                    target,
-                                    dst_root,
-                                    staging,
-                                    "incoming-failed",
-                                ),
-                            )
-                        )
-                        with self.steps.step(section, "sync") as step:
-                            started = time.monotonic()
-                            res = rsync_ch.sync(
-                                delete=True,
-                                whole_file=True,
-                                bytes_total=known_total,
-                                on_progress=self._rsync_progress(step, started, "direct"),
-                            )
-                            if self.verify_files:
-                                step.update("verifying files")
-                                self._verify_files_match(
-                                    f"migrate {label}",
-                                    op.target,
-                                    lambda: source.checksums(src_root, keys),
-                                    lambda: target.checksums(f"{dst_root}/{staging}", keys),
+                        known_total = None if (restored or reuse.resumed) else (keys_size or None)
+                        if running_stacks:
+                            target.log(f"pre-copy {label}")
+                            t0 = rsync_ch.source_epoch()
+                            with self.steps.step(section, "pre-copy") as step:
+                                started = time.monotonic()
+                                pre = rsync_ch.sync(
+                                    delete=restored,
+                                    whole_file=True,
+                                    bytes_total=known_total,
+                                    on_progress=self._rsync_progress(step, started, "direct"),
                                 )
-                            step.result = self._sync_summary(res)
-                    staged += key_pairs
-                    keys_copied = True
+                                step.result = self._sync_summary(pre)
+                            self._stop_migrating(
+                                source, src, running_stacks, undo, section=section, op=op
+                            )
+                            stopped = True
+                            undo.append(
+                                (
+                                    f"archive the partial copy on {op.target}",
+                                    partial(
+                                        self._archive_if_there,
+                                        target,
+                                        dst_root,
+                                        sync_staging,
+                                        "incoming-failed",
+                                    ),
+                                )
+                            )
+                            target.log(f"final sync {label}")
+                            with self.steps.step(section, "final sync") as step:
+                                started = time.monotonic()
+                                delta = rsync_ch.sync(
+                                    delete=True,
+                                    checksum_since=max(t0 - 2, 0),
+                                    on_progress=self._rsync_progress(step, started, "direct delta"),
+                                )
+                                if self.verify_files:
+                                    step.update("verifying files")
+                                    self._verify_files_match(
+                                        f"migrate {label}",
+                                        op.target,
+                                        lambda: source.checksums(src_root, src_rels),
+                                        lambda: target.checksums(
+                                            f"{dst_root}/{sync_staging}", src_rels
+                                        ),
+                                    )
+                                step.result = self._sync_summary(delta, delta=True)
+                        else:
+                            stopped = True
+                            target.log(f"sync {label}")
+                            undo.append(
+                                (
+                                    f"archive the partial copy on {op.target}",
+                                    partial(
+                                        self._archive_if_there,
+                                        target,
+                                        dst_root,
+                                        sync_staging,
+                                        "incoming-failed",
+                                    ),
+                                )
+                            )
+                            with self.steps.step(section, "sync") as step:
+                                started = time.monotonic()
+                                res = rsync_ch.sync(
+                                    delete=True,
+                                    whole_file=True,
+                                    bytes_total=known_total,
+                                    on_progress=self._rsync_progress(step, started, "direct"),
+                                )
+                                if self.verify_files:
+                                    step.update("verifying files")
+                                    self._verify_files_match(
+                                        f"migrate {label}",
+                                        op.target,
+                                        lambda: source.checksums(src_root, src_rels),
+                                        lambda: target.checksums(
+                                            f"{dst_root}/{sync_staging}", src_rels
+                                        ),
+                                    )
+                                step.result = self._sync_summary(res)
+                        staged += [
+                            (dst_root, sync_staging, s_rel, d_rel, d_key)
+                            for s_rel, d_rel, d_key in items
+                        ]
+                        copied_batches.add((src_root, dst_root))
 
         if not stopped:
             self._stop_migrating(source, src, running_stacks, undo, section=section, op=op)
             target.log(f"copy {label}")
-            undo.append(
-                (
-                    f"archive the partial copy on {op.target}",
-                    partial(self._archive_if_there, target, dst_root, staging, "incoming-failed"),
+            for d_root in dict.fromkeys(
+                [dr for (_, dr) in batches if (_, dr) not in copied_batches]
+                + [key_root_and_rel(dst_dirs, nk)[0] for _, nk in streams if not is_volume(nk)]
+            ):
+                stagings_used.append((d_root, default_staging))
+                undo.append(
+                    (
+                        f"archive the partial copy on {op.target}",
+                        partial(
+                            self._archive_if_there,
+                            target,
+                            d_root,
+                            default_staging,
+                            "incoming-failed",
+                        ),
+                    )
                 )
-            )
 
-        if keys and not keys_copied:
+        for (src_root, dst_root), items in batches.items():
+            if (src_root, dst_root) in copied_batches:
+                continue
+            src_rels = [s_rel for s_rel, _, _ in items]
+            batch_size = sum(self._size_of(op.source, src_root, r) or 0 for r in src_rels)
             with self.steps.step(section, "copy") as step:
                 started = time.monotonic()
                 result = transfer_data(
                     source.remote,
                     src_root,
-                    keys,
+                    src_rels,
                     target.remote,
                     dst_root,
-                    staging,
-                    on_progress=self._bytes_progress(step, keys_size or None, started),
+                    default_staging,
+                    on_progress=self._bytes_progress(step, batch_size or None, started),
                 )
                 if self.verify_files:
                     step.update("verifying files")
                     self._verify_files_match(
                         f"migrate {label}",
                         op.target,
-                        lambda: source.checksums(src_root, keys),
-                        lambda: target.checksums(f"{dst_root}/{staging}", keys),
+                        lambda sr=src_root, rk=src_rels: source.checksums(sr, rk),  # type: ignore[misc]
+                        lambda dr=dst_root, rk=src_rels: target.checksums(  # type: ignore[misc]
+                            f"{dr}/{default_staging}", rk
+                        ),
                     )
                 step.result = f"{human_size(result.bytes_transferred)} ({result.mode}, verified)"
-            staged += [(key, to_target.get(key, key)) for key in keys]
+            staged += [
+                (dst_root, default_staging, s_rel, d_rel, d_key) for s_rel, d_rel, d_key in items
+            ]
 
         for key, new_key in streams:
-            spec = mount_spec(src_root, key)
-            if not self._data_there(source, src_root, key):
+            spec = mount_spec(src_dirs, key)
+            if not self._data_there(source, src_dirs, key):
                 self.steps.info(
                     section,
                     f"{key_label(key)} is not on {op.source}; nothing to copy",
@@ -896,16 +942,22 @@ class Executor:
                 continue
             if is_volume(new_key):
                 self._make_room(
-                    target, dst_root, new_key, compose_labels(dst.desired.state, new_key), undo, dst
+                    target,
+                    dst_dirs,
+                    new_key,
+                    compose_labels(dst.desired.state, new_key),
+                    undo,
+                    dst,
                 )
                 dst_spec, dst_folder = volume_name(new_key), ""
                 dest = dst_spec
             else:
+                d_root, d_rel = key_root_and_rel(dst_dirs, new_key)
                 name = archive_name(key)
-                dst_spec, dst_folder = dst_root, f"{staging}/{name}"
-                dest = f"{dst_root}/{staging}/{name}"
-                staged.append((name, new_key))
-            stream_size = self._size_of(op.source, src_root, key)
+                dst_spec, dst_folder = d_root, f"{default_staging}/{name}"
+                dest = f"{d_root}/{default_staging}/{name}"
+                staged.append((d_root, default_staging, name, d_rel, new_key))
+            stream_size = self._size_of(op.source, src_dirs, key)
             with self.steps.step(section, f"copy ({key_label(new_key)})") as step:
                 started = time.monotonic()
                 result = transfer_data(
@@ -928,27 +980,27 @@ class Executor:
                 step.result = f"{human_size(result.bytes_transferred)} ({result.mode}, verified)"
 
         # Into place, after whatever is already at the target paths.
-        for name, new_key in staged:
-            state = target.data_state(dst_root, new_key)
+        for dst_root, staging, name, dst_rel, new_key in staged:
+            state = target.data_state(dst_root, dst_rel)
             if state == "data":
                 if not self.replace_stale:
                     raise ApplyError(
-                        f"migrate {label}: {dst_root}/{new_key} already has data (--replace-stale)"
+                        f"migrate {label}: {dst_root}/{dst_rel} already has data (--replace-stale)"
                     )
-                aside = f"{dst_root}/{ARCHIVE_DIR}/{new_key}-{self.stamp}"
-                back = target.move(f"{dst_root}/{new_key}", aside)
+                aside = f"{dst_root}/{ARCHIVE_DIR}/{dst_rel}-{self.stamp}"
+                back = target.move(f"{dst_root}/{dst_rel}", aside)
                 undo.append((f"restore {new_key} on {op.target}", back))
                 self._sidecar(target, dst_root, new_key, "replaced", dst.old_services)
             elif state == "empty":
-                target.helper(dst_root, 'rmdir "/x/$1"', new_key)
+                target.helper(dst_root, 'rmdir "/x/$1"', dst_rel)
                 undo.append(
                     (
                         f"recreate {new_key} on {op.target}",
-                        partial(target.helper, dst_root, 'mkdir -p "/x/$1"', new_key),
+                        partial(target.helper, dst_root, 'mkdir -p "/x/$1"', dst_rel),
                     )
                 )
             target.log(f"place {new_key}")
-            final = f"{dst_root}/{new_key}"
+            final = f"{dst_root}/{dst_rel}"
             target.move(f"{dst_root}/{staging}/{name}", final)
             undo.append(
                 (
@@ -956,22 +1008,24 @@ class Executor:
                     partial(
                         target.move,
                         final,
-                        f"{dst_root}/{ARCHIVE_DIR}/{new_key}-failed-{self.stamp}",
+                        f"{dst_root}/{ARCHIVE_DIR}/{dst_rel}-failed-{self.stamp}",
                     ),
                 )
             )
-        if target.exists(f"{dst_root}/{staging}"):
-            target.helper(dst_root, 'find "/x/$1" -depth -type d -empty -delete', staging)
+        for dst_root, staging in dict.fromkeys(stagings_used):
+            if target.exists(f"{dst_root}/{staging}"):
+                target.helper(dst_root, 'find "/x/$1" -depth -type d -empty -delete', staging)
 
-    def _data_there(self, node: Node, root: str, key: str) -> bool:
+    def _data_there(self, node: Node, root: str | Dirs, key: str) -> bool:
         if is_volume(key):
             return node.volume_exists(volume_name(key))
-        return node.exists(f"{root}/{key}")
+        base, rel = key_root_and_rel(root, key)
+        return node.exists(f"{base}/{rel}")
 
     def _make_room(
         self,
         node: Node,
-        root: str,
+        root: str | Dirs,
         key: str,
         labels: Mapping[str, str],
         undo: Undo,
@@ -981,42 +1035,54 @@ class Executor:
         (only with --replace-stale); a volume is created with the labels compose expects."""
         if is_volume(key):
             name = volume_name(key)
+            vol_root = root.primary_root if isinstance(root, Dirs) else root
             if node.volume_exists(name):
                 if not node.has_data(name):
                     return  # empty: compose (or Docker) made it; used as it is
                 self._refuse_stale(node, key)
-                self._archive_volume(node, root, name, "replaced", work.old_services, undo)
+                self._archive_volume(node, vol_root, name, "replaced", work.old_services, undo)
                 self.steps.note(f"{node.name}: volume {name} was in the way; archived")
             node.volume_create(name, labels)
             undo.append((f"remove volume {name} on {node.name}", partial(node.volume_remove, name)))
             return
-        self._clear(node, root, key, undo, work)
-        node.helper(root, 'mkdir -p "/x/$1"', key)
+        base, rel = key_root_and_rel(root, key)
+        self._clear(node, base, rel, undo, work, key=key)
+        node.helper(base, 'mkdir -p "/x/$1"', rel)
         undo.append(
             (
                 f"archive the copy of {key} on {node.name}",
-                partial(self._archive_if_there, node, root, key, f"{key}-failed"),
+                partial(self._archive_if_there, node, base, rel, f"{rel}-failed"),
             )
         )
 
-    def _clear(self, node: Node, root: str, key: str, undo: Undo, work: NodeWork) -> None:
-        """Nothing at the directory ``key``: data is archived (--replace-stale), an empty
-        directory (Docker's, for a missing bind source) removed."""
-        state = node.data_state(root, key)
+    def _clear(
+        self,
+        node: Node,
+        root: str,
+        rel: str,
+        undo: Undo,
+        work: NodeWork,
+        *,
+        key: str | None = None,
+    ) -> None:
+        """Nothing at the directory ``rel`` under ``root``: data is archived (--replace-stale),
+        an empty directory (Docker's, for a missing bind source) removed."""
+        label_key = key or rel
+        state = node.data_state(root, rel)
         if state == "data":
-            self._refuse_stale(node, key)
-            aside = f"{root}/{ARCHIVE_DIR}/{key}-{self.stamp}"
-            back = node.move(f"{root}/{key}", aside)
+            self._refuse_stale(node, label_key)
+            aside = f"{root}/{ARCHIVE_DIR}/{rel}-{self.stamp}"
+            back = node.move(f"{root}/{rel}", aside)
             undo.append(
-                (f"restore {key} on {node.name}", partial(self._unarchive, node, aside, back))
+                (f"restore {label_key} on {node.name}", partial(self._unarchive, node, aside, back))
             )
-            self._sidecar(node, root, key, "replaced", work.old_services)
+            self._sidecar(node, root, label_key, "replaced", work.old_services)
         elif state == "empty":
-            node.helper(root, 'rmdir "/x/$1"', key)
+            node.helper(root, 'rmdir "/x/$1"', rel)
             undo.append(
                 (
-                    f"recreate {key} on {node.name}",
-                    partial(node.helper, root, 'mkdir -p "/x/$1"', key),
+                    f"recreate {label_key} on {node.name}",
+                    partial(node.helper, root, 'mkdir -p "/x/$1"', rel),
                 )
             )
 
@@ -1037,7 +1103,7 @@ class Executor:
         moved back (it leaves the archive); otherwise a copy, checked, the archive kept."""
         target, work = nodes[op.node], by_node[op.node]
         source = nodes.get(op.source) or Node(node_remote(op.source))  # only read
-        root = work.desired.dirs.appdata_dir
+        dirs = work.desired.dirs
         label = f"{op.service} on {op.node}"
         for entry, key in op.entries:
             archived = f"{op.root}/{ARCHIVE_DIR}/{entry}"
@@ -1046,8 +1112,9 @@ class Executor:
                 f"restore {label}: {key_label(key)} from {op.source}'s {ARCHIVE_DIR}/{entry}"
             )
             if op.source == op.node and not is_volume(key):
-                self._clear(target, root, key, undo, work)
-                back = target.move(archived, f"{root}/{key}")
+                root, rel = key_root_and_rel(dirs, key)
+                self._clear(target, root, rel, undo, work, key=key)
+                back = target.move(archived, f"{root}/{rel}")
                 undo.append((f"put {entry} back in {op.node}'s archive", back))
                 # Its description stays, renamed: the entry is no longer in the archive.
                 folder, name = posixpath.split(archived)
@@ -1062,8 +1129,8 @@ class Executor:
                     )
                 )
                 continue
-            self._make_room(target, root, key, compose_labels(work.desired.state, key), undo, work)
-            spec = mount_spec(root, key)
+            self._make_room(target, dirs, key, compose_labels(work.desired.state, key), undo, work)
+            spec = mount_spec(dirs, key)
             if op.source == op.node:
                 target.copy(archived, spec)
                 sent = source.sums(archived)
@@ -1209,8 +1276,8 @@ class Executor:
             node.log(f"move {now} -> {new}")
             with self.steps.step(work.node, f"move {now} → {new}"):
                 if move.kind == DATA:
-                    root = new.removesuffix("/" + move.new)
-                    self._clear(node, root, move.new, undo, work)
+                    root, rel = key_root_and_rel(work.desired.dirs, move.new)
+                    self._clear(node, root, rel, undo, work, key=move.new)
                 back = node.move(now, new)
             undo.append((f"move {new} back", back))
 
@@ -1305,17 +1372,17 @@ class Executor:
 
     def _copy_renamed(self, node: Node, work: NodeWork, old: str, new: str, undo: Undo) -> None:
         """Renamed data with a volume on either side: copied (and checked) while it is stopped."""
-        root = work.desired.dirs.appdata_dir
+        dirs = work.desired.dirs
         label = f"{key_label(old)} → {key_label(new)}"
         node.log(f"copy {label}")
-        if not self._data_there(node, root, old):
+        if not self._data_there(node, dirs, old):
             self.steps.note(
                 f"[yellow]![/] {work.node}: {key_label(old)} is not there; nothing to copy"
             )
             return
         with self.steps.step(work.node, f"copy {label}"):
-            self._make_room(node, root, new, compose_labels(work.desired.state, new), undo, work)
-            source, target = mount_spec(root, old), mount_spec(root, new)
+            self._make_room(node, dirs, new, compose_labels(work.desired.state, new), undo, work)
+            source, target = mount_spec(dirs, old), mount_spec(dirs, new)
             node.copy(source, target)
             if node.sums(source) != node.sums(target):
                 raise ApplyError(f"{work.node}: the copy {label} differs from the original")
@@ -1409,7 +1476,7 @@ class Executor:
 
     def _archive_all(self, node: Node, work: NodeWork, undo: Undo) -> list[str]:
         archived: list[str] = []
-        appdata = work.desired.dirs.appdata_dir
+        dirs = work.desired.dirs
         for key, reason in work.archive:
             if is_volume(key):
                 name = volume_name(key)
@@ -1425,19 +1492,20 @@ class Executor:
                         f"{'uses' if len(users) == 1 else 'use'} it"
                     )
                     continue
-                self._archive_volume(node, appdata, name, reason, work.old_services, undo)
+                self._archive_volume(node, dirs.primary_root, name, reason, work.old_services, undo)
                 archived.append(f"volume {name}")
                 continue
-            now = f"{appdata}/{key}"
+            root, rel = key_root_and_rel(dirs, key)
+            now = f"{root}/{rel}"
             if not node.exists(now):
                 continue
-            new = f"{appdata}/{ARCHIVE_DIR}/{key}-{self.stamp}"
+            new = f"{root}/{ARCHIVE_DIR}/{rel}-{self.stamp}"
             node.log(f"archive {now}")
             back = node.move(now, new)
             undo.append(
                 (f"unarchive {key} on {work.node}", partial(self._unarchive, node, new, back))
             )
-            self._sidecar(node, appdata, key, reason, work.old_services)
+            self._sidecar(node, root, key, reason, work.old_services)
             archived.append(f"{key}/")
         home = work.desired.dirs.deploy_dir
         if work.discard:

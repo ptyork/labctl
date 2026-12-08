@@ -11,7 +11,6 @@ import click
 from rich.markup import escape
 
 from labctl.adopt import (
-    APPDATA,
     DEPLOY,
     Added,
     Host,
@@ -19,8 +18,8 @@ from labctl.adopt import (
     dir_problem,
     last_applied_folder,
     read_host,
-    suggest_appdata_dir,
     suggest_deploy_dir,
+    suggest_managed_dir,
     valid_name,
 )
 from labctl.cli import menu
@@ -29,6 +28,7 @@ from labctl.cli.render import render_checked
 from labctl.click import DebugOptions
 from labctl.compose import ComposeError
 from labctl.console import console
+from labctl.envfile import read_sources
 from labctl.remote import Remote, RemoteError, use_ssh_user
 from labctl.repo import Applied, ConfigRepo, RepoError
 from labctl.settings import Settings, SettingsError, read_shared_node_config, ssh_user_problem
@@ -42,7 +42,15 @@ from labctl.validate import check_new_node
 @click.option(
     "--appdata-dir",
     metavar="DIR",
-    help="APPDATA_DIR: the services' data, migrated with them (may start with $DEPLOY_DIR).",
+    help="Path for the primary managed data dir (shorthand for -m APPDATA_DIR=DIR).",
+)
+@click.option(
+    "--managed-dir",
+    "-m",
+    "managed_dir_flags",
+    multiple=True,
+    metavar="VAR=DIR",
+    help="Path for a managed data dir variable (repeatable, e.g. -m DB_DIR=/nvme/db).",
 )
 @click.option(
     "--ssh-user",
@@ -61,6 +69,7 @@ def add_cmd(
     name: str,
     deploy_dir: str | None,
     appdata_dir: str | None,
+    managed_dir_flags: tuple[str, ...],
     ssh_user: str,
     no_import: bool,
     no_restore: bool,
@@ -93,12 +102,31 @@ def add_cmd(
         past = None if no_restore else last_applied_folder(repo, nodes_dir, name)
     except (SettingsError, RepoError) as exc:
         raise click.ClickException(str(exc)) from exc
-    if past is not None and _restore(repo, past, folder, deploy_dir or appdata_dir or ssh_user):
+    managed_vars = settings.managed_dirs
+    given_managed = _parse_managed_flags(managed_vars, appdata_dir, managed_dir_flags)
+    shared_sources, _ = read_sources(nodes_dir, name)
+    shared_env = {k: v for values in shared_sources for k, v in values.items()}
+
+    if past is not None and _restore(
+        repo, past, folder, deploy_dir or appdata_dir or ssh_user or bool(given_managed)
+    ):
         _validate(settings, name)
         return
-    if not is_terminal() and not (deploy_dir and appdata_dir):
+    missing_non_tty = [
+        var for var in managed_vars if var not in given_managed and var not in shared_env
+    ]
+    if not is_terminal() and (not deploy_dir or missing_non_tty):
+        flags = " and ".join(
+            [
+                *(["--deploy-dir"] if not deploy_dir else []),
+                *(
+                    "--appdata-dir" if var == "APPDATA_DIR" else f"-m {var}=DIR"
+                    for var in missing_non_tty
+                ),
+            ]
+        )
         raise click.ClickException(
-            "No terminal to ask in: pass --deploy-dir and --appdata-dir (labctl does not guess "
+            f"No terminal to ask in: pass {flags} (labctl does not guess "
             "where the stacks or the data go)"
         )
 
@@ -111,7 +139,8 @@ def add_cmd(
             answer = menu.confirm(f"Add {name} anyway?", default=False)
             if not answer:
                 raise click.ClickException("Not added")
-        if host is not None and host.projects and not (deploy_dir and appdata_dir):
+        all_given = bool(deploy_dir) and all(var in given_managed for var in managed_vars)
+        if host is not None and host.projects and not all_given:
             console.print(f"{escape(name)} runs:")
             for project in host.projects:
                 where = project.working_dir or "?"
@@ -122,12 +151,32 @@ def add_cmd(
             suggest_deploy_dir(nodes_dir, others, host),
             "Where labctl puts its stacks.",
         )
-        appdata = appdata_dir or _ask(
-            name,
-            APPDATA,
-            suggest_appdata_dir(nodes_dir, others, host, deploy),
-            "The services' data: what labctl migrates and archives.",
-        )
+        chosen_managed: dict[str, str] = {}
+        prior_refs: list[str] = []
+        for idx, var in enumerate(managed_vars):
+            if var in given_managed:
+                chosen_managed[var] = given_managed[var]
+            elif not is_terminal():
+                chosen_managed[var] = shared_env[var]
+            else:
+                inherited = shared_env.get(var, "")
+                suggestion = suggest_managed_dir(
+                    nodes_dir,
+                    others,
+                    host,
+                    deploy,
+                    var,
+                    is_primary=(idx == 0),
+                    shared_default=inherited,
+                )
+                hint = (
+                    f"Inherited from _shared ({inherited}); keep or override."
+                    if inherited
+                    else "Managed service data: what labctl migrates and archives."
+                )
+                chosen_managed[var] = _ask(name, var, suggestion, hint, refs=prior_refs)
+            prior_refs.append(var)
+        primary_path = chosen_managed[managed_vars[0]]
         if not no_import and host is None:
             console.print(f"[yellow]![/] {escape(name)}: nothing imported")
         try:
@@ -135,11 +184,12 @@ def add_cmd(
                 settings,
                 name,
                 deploy,
-                appdata,
+                primary_path,
                 None if no_import else host,
                 others,
                 _ask_secrets if is_terminal() else None,
                 ssh_user,
+                managed_dirs=chosen_managed,
             )
         except (RemoteError, ComposeError) as exc:
             raise click.ClickException(str(exc)) from exc
@@ -147,6 +197,43 @@ def add_cmd(
     finally:
         Remote.close_all([name])
     _validate(settings, name)
+
+
+def add_node_interactive(name: str) -> None:
+    """Run the interactive `labctl node add NAME` flow from a TUI."""
+    ctx = click.Context(add_cmd)
+    ctx.invoke(
+        add_cmd,
+        name=name,
+        deploy_dir=None,
+        appdata_dir=None,
+        managed_dir_flags=(),
+        ssh_user="",
+        no_import=False,
+        no_restore=False,
+    )
+
+
+def _parse_managed_flags(
+    managed_vars: Sequence[str],
+    appdata_dir: str | None,
+    flags: tuple[str, ...],
+) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    if appdata_dir:
+        target = "APPDATA_DIR" if "APPDATA_DIR" in managed_vars else managed_vars[0]
+        parsed[target] = appdata_dir
+    for raw in flags:
+        var, eq, value = raw.partition("=")
+        var, value = var.strip(), value.strip()
+        if not eq or not var or not value:
+            raise click.ClickException(f"--managed-dir expects VAR=DIR, got '{raw}'")
+        if var not in managed_vars:
+            raise click.ClickException(
+                f"--managed-dir: '{var}' is not in managed_dirs ({', '.join(managed_vars)})"
+            )
+        parsed[var] = value
+    return parsed
 
 
 def _validate(settings: Settings, name: str) -> None:
@@ -157,9 +244,7 @@ def _validate(settings: Settings, name: str) -> None:
         sys.exit(1)
 
 
-def _restore(
-    repo: ConfigRepo, past: tuple[Applied, str], folder: Path, dirs_given: str | None
-) -> bool:
+def _restore(repo: ConfigRepo, past: tuple[Applied, str], folder: Path, dirs_given: object) -> bool:
     """Bring the node's folder back from ``past`` (asked in a terminal); False: add it anew."""
     applied, path = past
     if is_terminal():
@@ -221,12 +306,12 @@ def _report(name: str, added: Added) -> None:
         )
 
 
-def _ask(node: str, var: str, suggestion: str, what: str) -> str:
+def _ask(node: str, var: str, suggestion: str, what: str, *, refs: Sequence[str] = ()) -> str:
     answer = menu.edit_text(
         f"{var} for {node}",
         suggestion,
         header=f"{what} Saved to nodes/{node}/node.env.",
-        validators=[lambda v: dir_problem(var, v)],
+        validators=[lambda v: dir_problem(var, v, refs=refs)],
     )
     if answer is None:
         raise click.ClickException("Not added")

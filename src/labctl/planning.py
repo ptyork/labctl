@@ -398,14 +398,14 @@ def _restores(collected: Collected, plan: Plan, options: Options, ask: Ask | Non
     adds = [op for op in plan.operations if isinstance(op, Add)]
     if not any(states[op.node].services[op.service].stateful for op in adds):
         return Restores()
-    roots = {}
+    roots: dict[str, tuple[str, ...]] = {}
     for node, view in collected.nodes.items():
         if view.on_node is None:  # not read
             continue
         # A node not named keeps its archive where its last apply put it.
         named = collected.scope.in_scope(node)
         dirs = view.desired.dirs if named or view.recorded_dirs is None else view.recorded_dirs
-        roots[node] = dirs.appdata_dir
+        roots[node] = dirs.root_paths
     archived = find_archives(roots, node_remote)
     return plan_restores(plan, states, archived, options.fresh, options.restore, ask)
 
