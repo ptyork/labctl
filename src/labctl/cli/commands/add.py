@@ -199,21 +199,6 @@ def add_cmd(
     _validate(settings, name)
 
 
-def add_node_interactive(name: str) -> None:
-    """Run the interactive `labctl node add NAME` flow from a TUI."""
-    ctx = click.Context(add_cmd)
-    ctx.invoke(
-        add_cmd,
-        name=name,
-        deploy_dir=None,
-        appdata_dir=None,
-        managed_dir_flags=(),
-        ssh_user="",
-        no_import=False,
-        no_restore=False,
-    )
-
-
 def _parse_managed_flags(
     managed_vars: Sequence[str],
     appdata_dir: str | None,

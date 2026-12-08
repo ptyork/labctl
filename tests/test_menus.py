@@ -130,3 +130,86 @@ def test_settings_edit_managed_dirs_add_and_delete(press: Keys, tmp_path: Path) 
     ]
     run("settings", "edit")
     assert read_managed_dirs(repo / "nodes") == ("APPDATA_DIR",)
+
+
+def test_confirm_borderless_when_title_unset() -> None:
+    from labctl.cli import menu as m
+
+    assert m._INLINE_CONFIRM_STYLES["show_border"] is False
+    assert m._CONFIRM_STYLES["show_border"] is True
+    assert m._DANGER_CONFIRM_STYLES["show_border"] is True
+
+
+def test_edit_single_node_dialog_updates_env_and_toml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from labctl.cli.commands import settings as settings_mod
+    from labctl.settings import Settings, read_node_override
+
+    repo = tmp_path / "repo"
+    (repo / "nodes" / "_shared").mkdir(parents=True)
+    (repo / "nodes" / "cirdan").mkdir(parents=True)
+    (repo / "nodes" / "cirdan" / "docker-compose.yml").write_text("services: {}\n")
+    (repo / "nodes" / "cirdan" / "node.env").write_text(
+        "# comment\nDEPLOY_DIR=/srv/docker\nAPPDATA_DIR=/srv/app\nOTHER=1\n"
+    )
+    (repo / ".git").mkdir()
+
+    captured: list[tuple[str, list[menu.FormField]]] = []
+
+    def fake_dialog(
+        title: str, fields: Sequence[menu.FormField], **kwargs: object
+    ) -> dict[str, str | bool]:
+        captured.append((title, list(fields)))
+        return {
+            "DEPLOY_DIR": "/opt/docker",
+            "APPDATA_DIR": "/opt/appdata",
+            "ssh_user": "root",
+            "helper_image": "custom/helper:1",
+        }
+
+    monkeypatch.setattr(menu, "run_dialog", fake_dialog)
+    settings_mod._edit_single_node(Settings(lab_config=repo, config_dir=tmp_path), "cirdan")
+
+    assert captured and captured[0][0] == "Node Settings: cirdan"
+    assert [f.key for f in captured[0][1]] == [
+        "DEPLOY_DIR",
+        "APPDATA_DIR",
+        "ssh_user",
+        "helper_image",
+    ]
+    env_text = (repo / "nodes" / "cirdan" / "node.env").read_text()
+    assert "# comment\n" in env_text and "OTHER=1\n" in env_text
+    assert "DEPLOY_DIR=/opt/docker\n" in env_text
+    assert "APPDATA_DIR=/opt/appdata\n" in env_text
+    own = read_node_override(repo / "nodes", "cirdan")
+    assert own.ssh_user == "root" and own.helper_image == "custom/helper:1"
+
+
+def test_run_dialog_with_real_get_rich_dialog(press: Keys, monkeypatch: pytest.MonkeyPatch) -> None:
+    from get_rich.dialog import dialog_control
+
+    monkeypatch.setattr(dialog_control, "get_key_reader", lambda **kwargs: press)
+    # Esc cancels cleanly.
+    press.keys = ["ESC"]
+    res = menu.run_dialog(
+        "Test Node",
+        [
+            menu.FormField("deploy", "DEPLOY_DIR", default="/srv/docker"),
+            menu.FormField("imp", "Import running stacks?", is_bool=True, default_bool=True),
+        ],
+        header="Test description",
+    )
+    assert res is None
+
+    # Tab past both fields to Save button, then Enter saves.
+    press.keys = ["TAB", "TAB", "ENTER"]
+    res = menu.run_dialog(
+        "Test Node",
+        [
+            menu.FormField("deploy", "DEPLOY_DIR", default="/srv/docker"),
+            menu.FormField("imp", "Import running stacks?", is_bool=True, default_bool=True),
+        ],
+        header="Test description",
+    )
+    assert res == {"deploy": "/srv/docker", "imp": True}

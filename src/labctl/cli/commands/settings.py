@@ -7,13 +7,25 @@ from pathlib import Path
 import click
 from rich.markup import escape
 
-from labctl.adopt import valid_name
+from labctl.adopt import (
+    DEPLOY,
+    add_node,
+    dir_problem,
+    last_applied_folder,
+    suggest_deploy_dir,
+    suggest_managed_dir,
+    valid_name,
+)
 from labctl.cli import menu
-from labctl.cli.commands.add import add_node_interactive
+from labctl.cli.commands.add import _ask_secrets, _check_node, _report, _restore
 from labctl.cli.commands.secrets import edit_secrets_menu
 from labctl.cli.common import edit_setting, save_setting
+from labctl.cli.render import render_checked
 from labctl.click import AliasedGroup
+from labctl.compose import ComposeError
 from labctl.console import console
+from labctl.envfile import node_env_file, read_sources, update_node_vars
+from labctl.remote import Remote, RemoteError, use_ssh_user
 from labctl.repo import ConfigRepo, RepoError, check_removable, delete_node_folder
 from labctl.settings import (
     DEFAULT_MANAGED_DIRS,
@@ -37,6 +49,7 @@ from labctl.settings import (
     ssh_user_problem,
     write_node_config,
 )
+from labctl.validate import check_new_node
 
 _REPO_KEYS = ("managed_dirs", "ssh_user")
 _NODE_KEYS = ("ssh_user", "helper_image")
@@ -441,12 +454,7 @@ def _edit_nodes_menu(repo: Settings) -> None:
             )
             if name is None:
                 continue
-            try:
-                add_node_interactive(name.strip())
-            except click.ClickException as exc:
-                console.print(f"[red]✗ {escape(exc.message)}[/]")
-            except SystemExit:
-                pass
+            _add_node_dialog(repo, name.strip(), nodes)
             continue
         if index is None:
             continue
@@ -458,89 +466,218 @@ def _edit_nodes_menu(repo: Settings) -> None:
         _edit_single_node(repo, node)
 
 
-def _edit_single_node(repo: Settings, node: str) -> None:
-    """Edit per-node node.toml overrides for a single node."""
-    selected = 0
-    while True:
-        shared = read_shared_node_config(repo.nodes_dir)
-        own = read_node_override(repo.nodes_dir, node)
-        ssh_display = (
-            _val(own.ssh_user)
-            if own.ssh_user
-            else f"{_val(shared.ssh_user)} {_tag('(Inherited)')}"
-            if shared.ssh_user
-            else _tag("(Unset)")
+def _node_form_fields(
+    managed_vars: tuple[str, ...],
+    *,
+    deploy: str,
+    managed_values: dict[str, str],
+    ssh_user: str,
+    helper_image: str,
+    include_import: bool = False,
+) -> list[menu.FormField]:
+    """Shared form fields for both adding and editing a node."""
+    fields: list[menu.FormField] = [
+        menu.FormField(
+            DEPLOY,
+            DEPLOY,
+            default=deploy,
+            validators=[_path_validator(DEPLOY, ())],
         )
-        helper_display = (
-            _val(own.helper_image)
-            if own.helper_image
-            else f"{_val(shared.helper_image)} {_tag('(Inherited)')}"
-            if shared.helper_image
-            else f"{_val(repo.helper_image)} {_tag('(Inherited)')}"
-            if repo.helper_image
-            else _tag("(Default)")
+    ]
+    prior: list[str] = []
+    for var in managed_vars:
+        fields.append(
+            menu.FormField(
+                var,
+                var,
+                default=managed_values.get(var, ""),
+                validators=[_path_validator(var, tuple(prior))],
+            )
         )
-        entries = [
-            ("ssh_user", "SSH User", ssh_display),
-            ("helper_image", "Docker Helper Image", helper_display),
-        ]
-        action, index = menu.choose_action(
-            f"Node Settings: {node}",
-            menu.rows([(label, shown) for _, label, shown in entries]),
-            actions={"d": "delete", "DELETE": "delete"},
+        prior.append(var)
+    fields.append(
+        menu.FormField(
+            "ssh_user",
+            "SSH User",
+            default=ssh_user,
+            validators=[_optional_ssh_validator],
+        )
+    )
+    fields.append(
+        menu.FormField(
+            "helper_image",
+            "Docker Helper Image",
+            default=helper_image,
+            validators=[_optional_helper_validator],
+        )
+    )
+    if include_import:
+        fields.append(
+            menu.FormField(
+                "import_stacks",
+                "Import running stacks?",
+                is_bool=True,
+                default_bool=True,
+            )
+        )
+    return fields
+
+
+def _add_node_dialog(repo: Settings, name: str, others: list[str]) -> None:
+    """Interactive Dialog-based `labctl node add NAME` flow launched from the Settings TUI."""
+    console.print(f"[bold bright_cyan]Running:[/] labctl node add {escape(name)}")
+    nodes_dir = repo.nodes_dir
+    folder = nodes_dir / name
+    if folder.exists() and any(folder.iterdir()):
+        console.print(f"[red]✗ {escape(str(folder))} already exists[/]")
+        return
+    try:
+        git_repo = ConfigRepo.open(repo.lab_config)
+        past = last_applied_folder(git_repo, nodes_dir, name)
+    except (SettingsError, RepoError) as exc:
+        console.print(f"[red]✗ {escape(str(exc))}[/]")
+        return
+    if past is not None:
+        try:
+            if _restore(git_repo, past, folder, None):
+                render_checked(check_new_node(repo, name))
+                return
+        except click.ClickException as exc:
+            console.print(f"[red]✗ {escape(exc.message)}[/]")
+            return
+
+    shared_cfg = read_shared_node_config(nodes_dir)
+    use_ssh_user(name, shared_cfg.ssh_user)
+    try:
+        host = _check_node(name)
+        usable = host is not None and host.docker and bool(host.compose)
+        if not usable:
+            if not menu.confirm(f"Add {name} anyway?", default=False):
+                console.print("[yellow]![/] Not added")
+                return
+        if host is not None and host.projects:
+            console.print(f"{escape(name)} runs:")
+            for project in host.projects:
+                where = project.working_dir or "?"
+                console.print(f"  - {escape(project.name)} ({escape(where)})")
+        managed_vars = repo.managed_dirs
+        shared_sources, _ = read_sources(nodes_dir, name)
+        shared_env = {k: v for values in shared_sources for k, v in values.items()}
+        deploy_suggestion = suggest_deploy_dir(nodes_dir, others, host)
+        managed_suggestions = {
+            var: suggest_managed_dir(
+                nodes_dir,
+                others,
+                host,
+                deploy_suggestion,
+                var,
+                is_primary=(idx == 0),
+                shared_default=shared_env.get(var, ""),
+            )
+            for idx, var in enumerate(managed_vars)
+        }
+        has_stacks = host is not None and bool(host.projects)
+        fields = _node_form_fields(
+            managed_vars,
+            deploy=deploy_suggestion,
+            managed_values=managed_suggestions,
+            ssh_user="",
+            helper_image="",
+            include_import=has_stacks,
+        )
+        answer = menu.run_dialog(
+            f"Add Node: {name}",
+            fields,
             header=(
-                f"Per-node overrides in nodes/{node}/node.toml "
-                "(overrides nodes/_shared/node.toml defaults)."
+                "Tab/Shift+Tab move between fields. Leave SSH User and Docker Helper Image "
+                "blank to use defaults."
             ),
-            footer="Enter edit • d clear override • Esc back",
-            selected=selected,
-            index_actions=("delete",),
             width=menu.SETTINGS_WIDTH,
         )
-        if action is None or index is None:
+        if answer is None:
+            console.print("[yellow]![/] Not added")
             return
-        selected = index
-        key = entries[index][0]
-        if action == "delete":
-            if key == "ssh_user" and own.ssh_user:
-                write_node_config(repo.nodes_dir, node, replace(own, ssh_user=""))
-                console.print(f"[green]✓[/] {escape(node)}: ssh_user override cleared")
-            elif key == "helper_image" and own.helper_image:
-                write_node_config(repo.nodes_dir, node, replace(own, helper_image=""))
-                console.print(f"[green]✓[/] {escape(node)}: helper_image override cleared")
-            continue
-        if key == "ssh_user":
-            new = menu.edit_text(
-                "SSH User",
-                own.ssh_user,
-                title=f"SSH User: {node}",
-                header=(
-                    f"SSH login user for {node} "
-                    "(leave blank to inherit _shared/node.toml or ~/.ssh/config)."
-                ),
-                validators=[lambda v: (ssh_user_problem(v.strip()) or None) if v.strip() else None],
-                width=menu.SETTINGS_WIDTH,
+        deploy = str(answer[DEPLOY])
+        chosen_managed = {var: str(answer[var]) for var in managed_vars}
+        ssh_user = str(answer["ssh_user"])
+        helper_image = str(answer["helper_image"])
+        do_import = bool(answer.get("import_stacks", True))
+        if do_import and host is None:
+            console.print(f"[yellow]![/] {escape(name)}: nothing imported")
+        if ssh_user:
+            use_ssh_user(name, ssh_user)
+        try:
+            added = add_node(
+                repo,
+                name,
+                deploy,
+                chosen_managed[managed_vars[0]],
+                host if do_import else None,
+                others,
+                _ask_secrets,
+                ssh_user,
+                managed_dirs=chosen_managed,
             )
-            if new is not None and new.strip() != own.ssh_user:
-                write_node_config(repo.nodes_dir, node, replace(own, ssh_user=new.strip()))
-                console.print(f"[green]✓[/] {escape(node)}: ssh_user updated")
-        else:
-            new = menu.edit_text(
-                "Docker Helper Image",
-                own.helper_image,
-                title=f"Docker Helper Image: {node}",
-                header=(
-                    f"Helper container image for {node} "
-                    "(leave blank to inherit _shared/node.toml or use the default)."
-                ),
-                validators=[
-                    lambda v: (helper_image_problem(v.strip()) or None) if v.strip() else None
-                ],
-                width=menu.SETTINGS_WIDTH,
-            )
-            if new is not None and new.strip() != own.helper_image:
-                write_node_config(repo.nodes_dir, node, replace(own, helper_image=new.strip()))
-                console.print(f"[green]✓[/] {escape(node)}: helper_image updated")
+            if helper_image:
+                write_node_config(
+                    nodes_dir,
+                    name,
+                    NodeConfig(ssh_user=ssh_user, helper_image=helper_image),
+                )
+        except (RemoteError, ComposeError, click.ClickException) as exc:
+            console.print(f"[red]✗ {escape(str(exc))}[/]")
+            return
+        _report(name, added)
+    finally:
+        Remote.close_all([name])
+    render_checked(check_new_node(repo, name))
+
+
+def _edit_single_node(repo: Settings, node: str) -> None:
+    """Edit a node's DEPLOY_DIR, managed dirs (node.env), and node.toml overrides in one Dialog."""
+    nodes_dir = repo.nodes_dir
+    managed_vars = repo.managed_dirs
+    shared_sources, own_env = read_sources(nodes_dir, node)
+    shared_env = {k: v for values in shared_sources for k, v in values.items()}
+    own_cfg = read_node_override(nodes_dir, node)
+    managed_current = {var: own_env.get(var, shared_env.get(var, "")) for var in managed_vars}
+    fields = _node_form_fields(
+        managed_vars,
+        deploy=own_env.get(DEPLOY, shared_env.get(DEPLOY, "")),
+        managed_values=managed_current,
+        ssh_user=own_cfg.ssh_user,
+        helper_image=own_cfg.helper_image,
+    )
+    answer = menu.run_dialog(
+        f"Node Settings: {node}",
+        fields,
+        header=(
+            f"Paths in nodes/{node}/node.env and overrides in nodes/{node}/node.toml. "
+            "Leave SSH User / Docker Helper Image blank to inherit."
+        ),
+        width=menu.SETTINGS_WIDTH,
+    )
+    if answer is None:
+        return
+    env_updates: dict[str, str | None] = {}
+    new_deploy = str(answer[DEPLOY])
+    if new_deploy != own_env.get(DEPLOY, shared_env.get(DEPLOY, "")):
+        env_updates[DEPLOY] = new_deploy
+    for var in managed_vars:
+        new_val = str(answer[var])
+        old_effective = own_env.get(var, shared_env.get(var, ""))
+        if new_val != old_effective:
+            # If reset back to the _shared default, drop the redundant override from node.env.
+            env_updates[var] = None if shared_env.get(var) == new_val else new_val
+    if env_updates:
+        update_node_vars(node_env_file(nodes_dir, node), env_updates)
+    new_ssh = str(answer["ssh_user"])
+    new_helper = str(answer["helper_image"])
+    cfg_changed = new_ssh != own_cfg.ssh_user or new_helper != own_cfg.helper_image
+    if cfg_changed:
+        write_node_config(nodes_dir, node, NodeConfig(ssh_user=new_ssh, helper_image=new_helper))
+    if env_updates or cfg_changed:
+        console.print(f"[green]✓[/] {escape(node)} updated")
 
 
 def _remove_node_interactive(repo: Settings, node: str) -> None:
@@ -638,6 +775,23 @@ def _has_override(nodes_dir: Path, node: str) -> bool:
     except SettingsError:
         return False
     return bool(own.ssh_user or own.helper_image)
+
+
+def _path_validator(var: str, refs: tuple[str, ...]) -> menu.Validator:
+    def check(value: str) -> str | None:
+        return dir_problem(var, value.strip(), refs=refs)
+
+    return check
+
+
+def _optional_ssh_validator(value: str) -> str | None:
+    cleaned = value.strip()
+    return (ssh_user_problem(cleaned) or None) if cleaned else None
+
+
+def _optional_helper_validator(value: str) -> str | None:
+    cleaned = value.strip()
+    return (helper_image_problem(cleaned) or None) if cleaned else None
 
 
 def _dir_validator(existing: list[str]) -> menu.Validator:

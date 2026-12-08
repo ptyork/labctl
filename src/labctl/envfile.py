@@ -198,6 +198,35 @@ def append_node_vars(path: Path, new_vars: Mapping[str, str]) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def update_node_vars(path: Path, updates: Mapping[str, str | None]) -> None:
+    """Update, add, or remove keys in ``node.env`` in place (keeping comments and other vars)."""
+    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    remaining = dict(updates)
+    out: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            raw_key = stripped.split("=", 1)[0].strip()
+            if raw_key.startswith("export "):
+                raw_key = raw_key[7:].strip()
+            if raw_key in remaining:
+                val = remaining.pop(raw_key)
+                if val is not None:
+                    out.append(_format_env_line(raw_key, val))
+                continue
+        out.append(line)
+    for key, val in remaining.items():
+        if val is not None:
+            out.append(_format_env_line(key, val))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(out) + ("\n" if out else ""), encoding="utf-8")
+
+
+def _format_env_line(key: str, value: str) -> str:
+    needs_quotes = any(c in value for c in " \t#\"'\\")
+    return f'{key}="{value}"' if needs_quotes else f"{key}={value}"
+
+
 def node_env_file(nodes_dir: Path, node: str) -> Path:
     return nodes_dir / node / NODE_ENV
 

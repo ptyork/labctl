@@ -7,10 +7,11 @@ message"), a title only names what a chooser chooses, and a header adds context 
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from get_rich import Chooser, Confirm, FileChooser, Input
+from get_rich import Chooser, Confirm, Dialog, FileChooser, Input
 from rich.markup import escape
 
 from labctl.console import console
@@ -49,12 +50,42 @@ _CONFIRM_STYLES: dict[str, Any] = {
     "prompt_style": "bold bright_white",
     "footer_style": VALUE,
 }
+_INLINE_CONFIRM_STYLES: dict[str, Any] = {
+    "show_border": False,
+    "header_style": SECONDARY,
+    "prompt_style": "bold bright_white",
+    "footer_style": VALUE,
+}
 _DANGER_CONFIRM_STYLES: dict[str, Any] = {
     "show_border": True,
     "border_style": "bold bright_red",
     "header_style": VALUE,
     "prompt_style": "bold bright_yellow",
     "footer_style": "bright_yellow",
+}
+_DIALOG_STYLES: dict[str, Any] = {
+    "show_border": True,
+    "border_style": "bright_cyan",
+    "header_style": SECONDARY,
+    "footer_style": VALUE,
+    "error_style": "bold bright_white on dark_red",
+    "active_control_background": "grey15",
+    "show_control_separator": False,
+}
+_DIALOG_INPUT_STYLES: dict[str, Any] = {
+    "show_border": False,
+    "prompt_style": "bold bright_cyan",
+    "prompt_char": ": ",
+    "prompt_char_style": VALUE,
+    "input_style": VALUE,
+    "caret_style": "blink bright_white on deep_sky_blue4",
+    "caret_mode": "block",
+    "error_style": "bold bright_white on dark_red",
+}
+_DIALOG_CONFIRM_STYLES: dict[str, Any] = {
+    "show_border": False,
+    "prompt_style": "bold bright_cyan",
+    "choice_style": VALUE,
 }
 
 
@@ -161,7 +192,10 @@ def confirm(
     width: int | None = None,
     danger: bool = False,
 ) -> bool | None:
-    """Yes or No; None when cancelled."""
+    """Yes or No; None when cancelled. Borderless when ``title`` is unset (unless ``danger``)."""
+    styles = (
+        _DANGER_CONFIRM_STYLES if danger else _CONFIRM_STYLES if title else _INLINE_CONFIRM_STYLES
+    )
     control = Confirm(
         prompt=prompt,
         choices=["Yes", "No"],
@@ -170,7 +204,7 @@ def confirm(
         title_text=title or None,
         header_text=_header(header),
         width=_box_width(width),
-        styles=_DANGER_CONFIRM_STYLES if danger else _CONFIRM_STYLES,
+        styles=styles,
     )
     _, index = control.run()
     return None if index is None else index == 0
@@ -224,3 +258,65 @@ def choose_dir(
     )
     chosen = control.run()
     return None if chosen is None else Path(chosen)
+
+
+@dataclass(frozen=True)
+class FormField:
+    """One field in a multi-field ``run_dialog`` form."""
+
+    key: str
+    prompt: str
+    default: str = ""
+    validators: Sequence[Validator] = ()
+    is_bool: bool = False
+    default_bool: bool = True
+
+
+def run_dialog(
+    title: str,
+    fields: Sequence[FormField],
+    *,
+    header: str = "",
+    width: int | None = SETTINGS_WIDTH,
+) -> dict[str, str | bool] | None:
+    """Bordered multi-field form dialog (Tab/Shift+Tab between fields, then Save or Cancel)."""
+    dialog = Dialog(
+        console=console,
+        title_text=title,
+        header_text=_header(header),
+        width=_box_width(width),
+        styles=_DIALOG_STYLES,
+    )
+    text_width = max((len(f.prompt) for f in fields if not f.is_bool), default=0)
+    for field in fields:
+        if field.is_bool:
+            dialog.add_control(
+                field.key,
+                Confirm(
+                    prompt=field.prompt,
+                    choices=["Yes", "No"],
+                    default_index=0 if field.default_bool else 1,
+                    styles=_DIALOG_CONFIRM_STYLES,
+                ),
+            )
+        else:
+            dialog.add_control(
+                field.key,
+                Input(
+                    prompt=field.prompt.ljust(text_width),
+                    default_value=field.default,
+                    validators=list(field.validators),
+                    styles=_DIALOG_INPUT_STYLES,
+                ),
+            )
+    raw = dialog.run()
+    if raw is None:
+        return None
+    result: dict[str, str | bool] = {}
+    for field in fields:
+        val = raw.get(field.key)
+        if field.is_bool:
+            result[field.key] = isinstance(val, tuple) and len(val) > 1 and val[1] == 0
+        else:
+            result[field.key] = "" if val is None else str(val).strip()
+    return result
