@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -208,6 +210,7 @@ def test_large_running_migrate_uses_two_pass_online_precopy(
             delete: bool = False,
             whole_file: bool = False,
             checksum_since: int | None = None,
+            online: bool = False,
             bytes_total: int | None = None,
             on_progress: Any = None,
         ) -> transfer.SyncResult:
@@ -221,6 +224,7 @@ def test_large_running_migrate_uses_two_pass_online_precopy(
                         files_transferred=100,
                     )
                 )
+            assert online is whole_file  # only the pre-copy may lose files on the way
             events.append(
                 f"sync(whole={whole_file},delete={delete},since={checksum_since},"
                 f"total={bytes_total})"
@@ -431,3 +435,60 @@ def test_real_docker_archive_reuse_and_parallel_clone(tmp_path: Path) -> None:
         assert reuse2.skipped == (("lidarr", "lidarr-20261202-100000", "removed"),)
     finally:
         node.remove(str(appdata / ".labctl" / "incoming"))
+
+
+@pytest.mark.parametrize("before", ["ssh-ed25519 AAAA me", "ssh-ed25519 AAAA me\n", ""])
+def test_the_temporary_key_leaves_the_users_keys_alone(before: str, tmp_path: Path) -> None:
+    keys = tmp_path / ".ssh" / "authorized_keys"
+    keys.parent.mkdir()
+    keys.write_text(before)
+
+    def sh(script: str, *args: str, path: str = os.environ["PATH"]) -> str:
+        env = {"HOME": str(tmp_path), "PATH": path}
+        command = ["sh", "-c", script, "sh", *args]
+        return subprocess.run(command, env=env, capture_output=True, text=True).stdout.strip()
+
+    wrapper = sh(transfer._INSTALL_TARGET_KEY, "marker-1", "ssh-ed25519 BBBB", "exit 0")
+    lines = keys.read_text().splitlines()
+    assert lines[:-1] == before.splitlines() and lines[-1].endswith("BBBB marker-1")
+
+    # A grep that could not write everything: the file stays as it is.
+    broken = tmp_path / "bin"
+    broken.mkdir()
+    (broken / "grep").write_text("#!/bin/sh\nexit 2\n")
+    (broken / "grep").chmod(0o755)
+    sh(transfer._CLEANUP_TARGET_KEY, "marker-1", "", path=f"{broken}:{os.environ['PATH']}")
+    assert keys.read_text().splitlines() == lines
+
+    sh(transfer._CLEANUP_TARGET_KEY, "marker-1", wrapper)
+    assert keys.read_text().splitlines() == before.splitlines()
+    assert [path.name for path in keys.parent.iterdir()] == ["authorized_keys"]
+
+
+def test_an_error_during_a_direct_transfer_is_the_one_raised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Broken(Remote):
+        def run_script(self, script: str, *args: str) -> str:
+            raise RemoteError("unreachable")
+
+    with (
+        pytest.raises(RemoteError, match="No space left on device"),
+        transfer.open_direct_session(Broken("a"), Broken("b"), "/srv", "x", "rsync") as session,
+    ):
+        assert session is None
+        raise RemoteError("No space left on device")
+
+
+def test_files_that_vanish_fail_only_the_final_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    popen = subprocess.Popen
+
+    def vanished(command: Any, **kwargs: Any) -> Any:
+        return popen(["sh", "-c", "cat > /dev/null; exit 24"], **kwargs)
+
+    session = transfer.DirectSession(Remote("a"), Remote("b"), "/tmp/x", "b", 22, "u", "x")
+    channel = transfer.DirectRsync(session, "/srv", ())
+    monkeypatch.setattr(subprocess, "Popen", vanished)
+    channel.sync(online=True)
+    with pytest.raises(RemoteError, match="failed"):
+        channel.sync()

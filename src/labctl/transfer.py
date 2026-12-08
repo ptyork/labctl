@@ -45,6 +45,8 @@ PRECOPY_THRESHOLD = 256 * 1024 * 1024  # 256 MiB
 CHUNK_SIZE = 256 * 1024  # 256 KiB pump chunks for relayed transfers
 _PROGRESS_INTERVAL = 0.25  # seconds between progress callbacks
 
+_RSYNC_VANISHED = 24  # rsync's exit code when source files vanished before it sent them
+
 _DD_BYTES = re.compile(r"(\d+)\s+bytes\b.*\bcopied\b")
 _RSYNC_BYTES = re.compile(r"^\s*([\d,]+)B?\s+\d+%")
 _RSYNC_CHK = re.compile(r"\(xfr#(\d+),\s*(to|ir)-chk=(\d+)/(\d+)\)")
@@ -420,6 +422,8 @@ mkdir -p "$HOME/.ssh"
 chmod 700 "$HOME/.ssh"
 touch "$HOME/.ssh/authorized_keys"
 chmod 600 "$HOME/.ssh/authorized_keys"
+# A last line without its newline would become one line with ours (and go with it on cleanup).
+if [ -n "$(tail -c1 "$HOME/.ssh/authorized_keys")" ]; then echo >> "$HOME/.ssh/authorized_keys"; fi
 printf 'restrict,command="sh %s" %s %s\\n' "$wrapper" "$pubkey" "$marker" \
   >> "$HOME/.ssh/authorized_keys"
 printf '%s\\n' "$wrapper"
@@ -431,8 +435,10 @@ wrapper="$2"
 if [ -n "$wrapper" ]; then rm -f -- "$wrapper"; fi
 if [ -f "$HOME/.ssh/authorized_keys" ]; then
   tmp=$(mktemp "$HOME/.ssh/.authorized_keys.XXXXXX") || exit 0
-  grep -vF -- "$marker" "$HOME/.ssh/authorized_keys" > "$tmp" || true
-  chmod 600 "$tmp" && mv -f "$tmp" "$HOME/.ssh/authorized_keys"
+  grep -vF -- "$marker" "$HOME/.ssh/authorized_keys" > "$tmp"
+  # 1: no other lines. Above that the copy is not complete (a full disk): keep the original.
+  if [ $? -le 1 ] && chmod 600 "$tmp"; then mv -f "$tmp" "$HOME/.ssh/authorized_keys"
+  else rm -f -- "$tmp"; fi
 fi
 """
 
@@ -467,7 +473,9 @@ def open_direct_session(
     marker = f"labctl-ephemeral-{token}"
     wrapper_path = ""
     src_tmp = ""
-    try:
+
+    def connect() -> DirectSession | None:
+        nonlocal wrapper_path, src_tmp
         with tempfile.TemporaryDirectory(prefix="labctl-keygen-") as keydir:
             key_path = Path(keydir) / "id"
             gen = subprocess.run(
@@ -477,8 +485,7 @@ def open_direct_session(
             )
             if gen.returncode != 0:
                 logger.debug("direct transfer skipped: ssh-keygen failed: %s", gen.stderr.strip())
-                yield None
-                return
+                return None
             privkey = key_path.read_text(encoding="utf-8")
             pubkey = (key_path.with_suffix(".pub")).read_text(encoding="utf-8").strip()
 
@@ -487,15 +494,13 @@ def open_direct_session(
         known_hosts = _known_hosts_lines(connect_host, port, host_keys)
         if not known_hosts:
             logger.debug("direct transfer skipped: no readable host keys on %s", target.host)
-            yield None
-            return
+            return None
 
         wrapper_body = _target_wrapper_script(target_spec, target_folder, target.host, mode)
         wrapper_path = target.run_script(_INSTALL_TARGET_KEY, marker, pubkey, wrapper_body).strip()
         if not wrapper_path or any(ch in wrapper_path for ch in '"\n\r'):
             logger.debug("direct transfer skipped: unusable wrapper path on %s", target.host)
-            yield None
-            return
+            return None
 
         src_tmp = source.run_script(_INSTALL_SOURCE_KEY, privkey, known_hosts).strip()
         session = DirectSession(
@@ -529,12 +534,18 @@ def open_direct_session(
                 probe.code,
                 probe.stderr.strip(),
             )
-            yield None
-            return
-        yield session
-    except (RemoteError, OSError) as exc:
-        logger.debug("direct transfer setup failed (%s -> %s): %s", source.host, target.host, exc)
-        yield None
+            return None
+        return session
+
+    try:
+        session = None
+        try:
+            session = connect()
+        except (RemoteError, OSError) as exc:
+            logger.debug(
+                "direct transfer setup failed (%s -> %s): %s", source.host, target.host, exc
+            )
+        yield session  # outside that except: an error of the transfer itself is the caller's
     finally:
         if src_tmp:
             try:
@@ -771,10 +782,13 @@ class DirectRsync:
         delete: bool = False,
         whole_file: bool = False,
         checksum_since: int | None = None,
+        online: bool = False,
         bytes_total: int | None = None,
         on_progress: RsyncProgressCallback | None = None,
     ) -> SyncResult:
-        """Run one rsync pass from ``source`` to ``target``; returns bytes and file counts."""
+        """Run one rsync pass from ``source`` to ``target``; returns bytes and file counts.
+        ``online``: the service runs, so files may vanish during the pass (a later one settles
+        it)."""
         s = self.session
         rsh = shlex.join(s.ssh_options("/key"))
         dst_path = f"/dst/{s.dst_folder}/" if s.dst_folder else "/dst/"
@@ -898,7 +912,7 @@ class DirectRsync:
             proc.stdout.close()
         if proc.stderr:
             proc.stderr.close()
-        if code:
+        if code and not (online and code == _RSYNC_VANISHED):
             errors = _clean_errors("".join(err_chunks) + "\n" + "".join(out_chunks))
             raise RemoteError(f"rsync {s.source.host} → {s.target.host} failed: {errors}")
         final = state[0]

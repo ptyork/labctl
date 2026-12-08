@@ -121,6 +121,11 @@ class Restore:
     entries: tuple[tuple[str, str], ...]  # (entry under archive/, data key on the node)
     reason: str = ""  # why it was archived: removed, migrated, renamed, replaced
     size: int | None = None
+    roots: tuple[str, ...] = ()  # each entry's root, when they are not all in ``root``
+
+    @property
+    def entry_roots(self) -> tuple[str, ...]:
+        return self.roots or (self.root,) * len(self.entries)
 
     @property
     def nodes(self) -> tuple[str, ...]:

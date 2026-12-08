@@ -76,7 +76,7 @@ from labctl.layout import (
     SIDECAR,
     archive_name,
 )
-from labctl.moves import DATA, VOLUME, Move, move_paths
+from labctl.moves import DATA, VOLUME, Move
 from labctl.node import Node, NodeError
 from labctl.planner import Migrate, Plan, Remove, Restore, archived_keys
 from labctl.progress import Progress, Step, format_elapsed
@@ -162,7 +162,7 @@ class NodeWork:
     old_stacks: tuple[Stack, ...]  # the stacks in DEPLOY_DIR now
     old_projects: frozenset[str]  # those of them (by name) that have containers
     old_stack_of: Mapping[str, str]  # service -> its stack now
-    moves: tuple[tuple[Move, str, str], ...]  # (move, path now, new path), in order
+    moves: tuple[Move, ...]  # in order: each one's paths are as the ones before leave them
     # (data key, why): removed services' data, migrates leaving, the old side of a volume rename
     archive: tuple[tuple[str, str], ...]
     replace: tuple[str, ...]  # top-level names the bundle replaces or removes
@@ -237,11 +237,7 @@ def node_work(plan: Plan, collected: Collected, scope: Scope) -> list[NodeWork]:
         migrates = [op for op in ops if isinstance(op, Migrate)]
         if migrates and node in moved:
             raise ApplyError(_migrate_and_move(node, migrates, plan.moves))
-        moves = tuple(
-            (move, now, new)
-            for move, now, new in move_paths(plan.moves)
-            if move.node == node and not move.carried
-        )
+        moves = tuple(move for move in plan.moves if move.node == node and not move.carried)
         present = {name for name, kind in names.items() if kind != "data"} | set(top_level(on_node))
         discard = tuple(sorted(present - set(desired.top_level)))
         trash = tuple(name for name in view.gone if name not in desired.state.stacks)
@@ -263,7 +259,7 @@ def node_work(plan: Plan, collected: Collected, scope: Scope) -> list[NodeWork]:
         ]
         archive += [
             (move.old, "renamed")
-            for move, _, _ in moves
+            for move in moves
             if move.kind == VOLUME
             and not (is_volume(move.old) and volume_name(move.old) in ext_volumes)
         ]
@@ -381,6 +377,8 @@ class Executor:
     commit_with: Callable[[], str] | None = None
     # The steps as they run (default: each finished step printed with ``say``).
     progress: Progress | None = None
+    # Called when a rollback starts (the caller keeps signals from interrupting it).
+    on_rollback: Callable[[], object] = lambda: None
     # Each node's containers before this run touched it.
     before: dict[str, Snapshot] = field(default_factory=dict)
     # True once a failed or interrupted run completed rollback without errors.
@@ -473,6 +471,8 @@ class Executor:
             for work in works:
                 self._record(nodes[work.node], work)
         except BaseException as exc:
+            self.on_rollback()
+            self.say = _whatever_the_terminal(self.say)
             reason = str(exc) or (
                 "interrupted" if isinstance(exc, KeyboardInterrupt) else type(exc).__name__
             )
@@ -732,6 +732,7 @@ class Executor:
             first_pass = channel.source_epoch()
             with self.steps.step(section, "pre-copy") as step:
                 pre = channel.sync(
+                    online=True,
                     delete=restored,
                     whole_file=True,
                     bytes_total=bytes_total,
@@ -1178,8 +1179,8 @@ class Executor:
         source = nodes.get(op.source) or Node(node_remote(op.source))  # only read
         dirs = work.desired.dirs
         label = f"{op.service} on {op.node}"
-        for entry, key in op.entries:
-            archived = f"{op.root}/{ARCHIVE_DIR}/{entry}"
+        for (entry, key), root in zip(op.entries, op.entry_roots, strict=True):
+            archived = f"{root}/{ARCHIVE_DIR}/{entry}"
             target.log(f"restore {entry} to {key}")
             self.steps.note(
                 f"restore {label}: {key_label(key)} from {op.source}'s {ARCHIVE_DIR}/{entry}"
@@ -1298,7 +1299,13 @@ class Executor:
     ) -> None:
         """Describe an archive entry next to it: what it held and where, for restoring it."""
         mounts = [
-            {"service": service.name, "stack": service.stack, "target": target, "key": k}
+            {
+                "service": service.name,
+                "stack": service.stack,
+                "target": target,
+                "key": k,
+                **({"image": service.image} if service.image else {}),
+            }
             for service in services.values()
             for target, k in service.mounts
             if k == key or (not is_volume(key) and under(k, key))
@@ -1346,7 +1353,8 @@ class Executor:
             undo.append(self._as_before(node, work.old_home, stack, stack.name in was_up, work))
 
         # b. Moves. A volume rename is a copy; the old side is archived with the rest (phase 3).
-        for move, now, new in work.moves:
+        for move in work.moves:
+            now, new = move.source, move.target
             if move.kind == VOLUME:
                 self._copy_renamed(node, work, move.old, move.new, undo)
                 continue
@@ -1618,6 +1626,19 @@ class Executor:
             node.upload(Path(tmp), home)
         node.script(f'printf "%s\\n" "$1" > "$HOME/{HOME_POINTER}"', home)
         self.recorded.append(work.node)
+
+
+def _whatever_the_terminal(say: Callable[[str], None]) -> Callable[[str], None]:
+    """``say`` for a rollback: a closed terminal or pipe (rich exits on a broken one) must not stop
+    it."""
+
+    def quietly(text: str) -> None:
+        try:
+            say(text)
+        except (OSError, SystemExit):
+            pass
+
+    return quietly
 
 
 def _service_replicas(desired: Desired, stack: str, service: str) -> int:

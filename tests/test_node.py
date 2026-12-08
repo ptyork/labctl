@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -10,9 +12,10 @@ import pytest
 from labctl import docker
 from labctl import node as node_module
 from labctl.layout import LOCK
+from labctl.moves import plan_moves
 from labctl.node import HeldLock, Node, NodeError, lock, read_lock
 from labctl.remote import MARK, Remote, RemoteError
-from labctl.state import Stack
+from labctl.state import Dirs, NodeState, Service, Stack
 
 HOME, APPDATA = "/srv/docker", "/srv/appdata"
 NEW = Stack("homelab-cirdan", ("docker-compose.yml",))
@@ -168,3 +171,81 @@ def test_reading_the_lock(monkeypatch: pytest.MonkeyPatch) -> None:
     answers(monkeypatch, 1)
     with pytest.raises(RemoteError, match="cannot read"):
         read_lock(Remote("cirdan"))
+
+
+def local_node(monkeypatch: pytest.MonkeyPatch) -> Node:
+    """The real Node, its helper's scripts run on this machine."""
+    node = Node(Remote("frodo"))
+
+    def helper(root: str, script: str, *args: str, read_only: bool = False) -> str:
+        local = [arg.replace("/x", root, 1) if arg.startswith("/x") else arg for arg in args]
+        command = ["sh", "-c", script.replace("/x/", f"{root}/"), "sh", *local]
+        done = subprocess.run(command, check=True, capture_output=True, text=True)
+        return done.stdout.replace(f"{root}/", "/x/")
+
+    monkeypatch.setattr(node, "helper", helper)
+    return node
+
+
+def test_moving_a_root_up_is_undone_by_moving_just_its_entries_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = tmp_path / "srv" / "data"
+    for name in ("plex", ".labctl", "with space"):
+        (data / name).mkdir(parents=True)
+    data.chmod(0o750)
+    (tmp_path / "srv" / "other").mkdir()
+    node = local_node(monkeypatch)
+    back = node.move(str(data), str(data.parent))
+    names = {".labctl", "other", "plex", "with space"}
+    assert {path.name for path in data.parent.iterdir()} == names
+    back()
+    assert {path.name for path in data.parent.iterdir()} == {"data", "other"}
+    assert {path.name for path in data.iterdir()} == names - {"other"}
+    assert data.stat().st_mode & 0o777 == 0o750
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "renamed"),
+    [
+        (("a", "a/in/app"), ("b", "a/in/app"), ""),  # APPDATA_DIR is moved back out
+        (("opt/docker", "data"), ("data/in/docker", "srv/data"), ""),  # into the place just left
+        (("a", "app"), ("a", "tank/app"), "plex"),  # a root, and data in it renamed
+    ],
+)
+def test_moves_that_build_on_each_other_run_and_are_undone(
+    old: tuple[str, str],
+    new: tuple[str, str],
+    renamed: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    before, after = (Dirs(*(f"{tmp_path}/{path}" for path in dirs)) for dirs in (old, new))
+    (Path(before.appdata_dir) / "plexms").mkdir(parents=True)
+    (Path(before.deploy_dir) / "files").mkdir(parents=True)
+
+    def state(key: str) -> dict[str, NodeState]:
+        return {"n": NodeState.of("n", Service("plex", (key,), mounts=(("/config", key),)))}
+
+    def tree() -> set[str]:
+        return {str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*")}
+
+    name = renamed or "plexms"
+    plan = plan_moves(state(name), state("plexms"), {"n": after}, {"n": before})
+    assert len(plan.moves) == 2 and not plan.conflicts
+    was, node = tree(), local_node(monkeypatch)
+    undo = [node.move(move.source, move.target) for move in plan.moves]
+    assert (Path(after.appdata_dir) / name).is_dir() and (Path(after.deploy_dir) / "files").is_dir()
+    for back in reversed(undo):
+        back()
+    assert tree() == was
+
+
+def test_nothing_is_moved_into_an_original_that_is_deleted_later(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = Helper(monkeypatch, elsewhere=True)
+    fake.node.move("/zconfig/appdata", "/optane/appdata")
+    with pytest.raises(NodeError, match="move one per apply"):
+        fake.node.move("/opt/docker", "/zconfig/appdata/docker")
+    fake.node.move("/opt/docker", "/zconfig/appdata2")

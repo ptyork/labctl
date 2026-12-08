@@ -9,6 +9,7 @@ Which file defines a service does not matter; compose's resolved output is the s
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
@@ -85,6 +86,42 @@ class Dirs:
                 return var
         return self.managed[0][0] if self.managed else "APPDATA_DIR"
 
+    def labelled_like(self, new: Dirs) -> Dirs:
+        """These dirs under the variable names (and order) ``new`` uses, so that the same data has
+        the same key in both: a root is the same one when its path is, else when its variable is;
+        a primary root found neither way became the new primary one."""
+        if self.managed == new.managed or not self.managed or not new.managed:
+            return self
+        left = list(self.managed)
+        found: dict[str, str] = {}
+
+        def pair(var: str, old: tuple[str, str] | None) -> None:
+            if var not in found and old in left:
+                left.remove(old)
+                found[var] = old[1]
+
+        for item in new.managed:
+            pair(item[0], item)
+        for var, path in new.managed:
+            pair(var, next((old for old in left if old[1] == path), None))
+        for var, _ in new.managed:
+            pair(var, next((old for old in left if old[0] == var), None))
+        pair(new.managed[0][0], self.managed[0])
+
+        names = dict(new.managed)
+        managed = [(var, found[var]) for var in names if var in found]
+        # No longer managed: kept under a name of its own, unless it holds a root that still is.
+        managed += [
+            (f"{var}_OLD" if var in names else var, path)
+            for var, path in left
+            if not any(PurePosixPath(kept).is_relative_to(path) for kept in found.values())
+        ]
+        # Bare keys are the primary root's: a primary root new to the node takes part as it is.
+        primary = new.primary_root_var
+        if primary not in dict(managed):
+            managed.insert(0, (primary, names[primary]))
+        return Dirs.from_managed(self.deploy_dir, managed)
+
     @property
     def is_default_single(self) -> bool:
         return self.managed == (("APPDATA_DIR", self.appdata_dir),)
@@ -160,6 +197,24 @@ class Service:
     def key(self) -> str:
         """Stable key on a node: ``stack/name``, or ``name`` when stack is empty."""
         return service_key(self.stack, self.name)
+
+    @property
+    def image(self) -> str:
+        """The image's repository (``postgres``, ``ghcr.io/immich-app/postgres``), ``build`` for one
+        built here; "" when the definition is not known."""
+        definition = json.loads(self.config) if self.config else {}
+        image = str(definition.get("image") or "").partition("@")[0]
+        if not image:
+            return "build" if definition.get("build") else ""
+        folder, slash, name = image.rpartition("/")
+        repository = folder + slash + name.partition(":")[0]
+        return repository.removeprefix("docker.io/").removeprefix("library/")
+
+    def same_app(self, stack: str, image: str) -> bool:
+        """Whether a service of this name in ``stack`` may be this one: in another stack only when
+        it runs the same image (many apps have a ``db``). An unknown image is not held against
+        it."""
+        return self.stack == stack or not (self.image and image) or self.image == image
 
     @property
     def stateful(self) -> bool:

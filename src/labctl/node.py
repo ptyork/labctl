@@ -34,17 +34,20 @@ class NodeError(Exception):
 
 
 # In the helper: $1 to $2 when one filesystem holds both (a rename); else it only says
-# "elsewhere". $2's parents are created.
+# "elsewhere". $2's missing parents are created, and printed first (innermost first).
 _MOVE = """\
 set -e
 if [ -e "$2" ] || [ -L "$2" ]; then echo "target already exists: $2" >&2; exit 1; fi
+parent=$(dirname "$2")
+while [ ! -e "$parent" ]; do printf '%s\\n' "$parent"; parent=$(dirname "$parent"); done
 mkdir -p "$(dirname "$2")"
 if [ "$(stat -c %d "$1")" != "$(stat -c %d "$(dirname "$2")")" ]; then echo elsewhere; exit 0; fi
 mv -T -- "$1" "$2"
 """
 
 # In the helper: move every entry inside $1 (including dotfiles like .labctl) UP into its existing
-# ancestor $2 (same filesystem), then remove $1. Refuses if any entry would collide in $2.
+# ancestor $2 (same filesystem), then remove $1. Refuses if any entry would collide in $2. Prints
+# $1's owner and mode, then each name moved, all NUL-terminated (for _MOVE_BACK).
 _MOVE_UP = """\
 set -eu
 src="$1"
@@ -65,11 +68,24 @@ for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
     exit 1
   fi
 done
+printf '%s\\0' "$(stat -c %u:%g "$src")" "$(stat -c %a "$src")"
 for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
   [ -e "$entry" ] || [ -L "$entry" ] || continue
-  mv -T -- "$entry" "$dst/$(basename "$entry")"
+  mv -T -- "$entry" "$dst/${entry##*/}"
+  printf '%s\\0' "${entry##*/}"
 done
 rmdir "$src" 2>/dev/null || true
+"""
+
+# In the helper, on /x: undo _MOVE_UP. $1: the directory it emptied, $2 and $3: its owner and mode,
+# then the names to move back into it.
+_MOVE_BACK = """\
+set -eu
+dir="$1"; owner="$2"; mode="$3"; shift 3
+mkdir -p "$dir"
+chown "$owner" "$dir"
+chmod "$mode" "$dir"
+for name in "$@"; do mv -T -- "/x/$name" "$dir/$name"; done
 """
 
 # In the helper, on /x: check CoW reflink capability and inspect newest non-failed archives for
@@ -302,17 +318,27 @@ class Node:
             NodeError:
                 It failed, or the copy differs from the original (the copy is removed).
         """
+        for original in self.moved_away:
+            if posixpath.commonpath([original, new]) == original:  # deleted once applied
+                raise NodeError(
+                    f"{self.name}: cannot move {now} to {new}: {original} was copied to another "
+                    "filesystem and is still there; move one per apply"
+                )
         root = posixpath.commonpath([now, new])
         if root == new and now != new:
             rel_src = posixpath.relpath(now, root)
-            if self.helper(root, _MOVE_UP, f"/x/{rel_src}", "/x").strip() != "elsewhere":
-                return partial(self.move, new, now)
+            moved = self.helper(root, _MOVE_UP, f"/x/{rel_src}", "/x")
+            if moved.strip() != "elsewhere":
+                back = moved.split("\0")[:-1]  # owner, mode, names
+                return partial(self.helper, root, _MOVE_BACK, f"/x/{rel_src}", *back)
             raise NodeError(
                 f"{self.name}: cannot move {now} into ancestor {new} across filesystems"
             )
         inside = [f"/x/{posixpath.relpath(path, root)}" for path in (now, new)]
-        if self.helper(root, _MOVE, *inside).strip() != "elsewhere":
-            return partial(self.move, new, now)
+        *made, last = self.helper(root, _MOVE, *inside).splitlines() or [""]
+        if last != "elsewhere":
+            made = [*made, last] if last else made
+            return partial(self._move_back, now, new, root, made)
         logger.debug(
             "%s: %s and %s are on different filesystems: copy and check", self.name, now, new
         )
@@ -323,11 +349,21 @@ class Node:
             self.remove(new)
             raise NodeError(f"{self.name}: the copy of {now} at {new} differs from the original")
         self.moved_away.append(now)
-        return partial(self._drop_copy, now, new)
+        return partial(self._drop_copy, now, new, root, made)
 
-    def _drop_copy(self, now: str, new: str) -> None:
+    def _move_back(self, now: str, new: str, root: str, made: list[str]) -> None:
+        self.move(new, now)
+        self._remove_made(root, made)
+
+    def _drop_copy(self, now: str, new: str, root: str, made: list[str]) -> None:
         self.remove(new)
         self.moved_away.remove(now)
+        self._remove_made(root, made)
+
+    def _remove_made(self, root: str, made: list[str]) -> None:
+        """Remove the parents a move created, if empty: an earlier move may go back there."""
+        if made:
+            self.helper(root, 'for dir in "$@"; do rmdir "$dir" || break; done', *made)
 
     def remove(self, path: str) -> None:
         """Delete a directory (as root)."""

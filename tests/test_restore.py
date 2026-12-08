@@ -208,3 +208,33 @@ def test_an_older_copy_is_not_restored_unasked_when_the_newest_is_a_symlink() ->
     assert [op.stamp for op in chosen.operations] == ["20260101-120000"] and not chosen.errors
     fresh = plan_restores(adding("bilbo", "plex"), plex, items, fresh=["plex"])
     assert fresh.operations == () and not fresh.errors
+
+
+def test_another_app_s_service_of_the_same_name_is_not_offered() -> None:
+    def wants(image: str) -> NodeState:
+        config = json.dumps({"image": image})
+        mounts = (("/data", "immich"),)
+        return NodeState.of(
+            "bilbo", Service("db", ("immich",), mounts=mounts, stack="immich", config=config)
+        )
+
+    old = archived("bilbo", "nextcloud-1", "nextcloud", [("db", "/data", "nextcloud")])
+    old.data["mounts"][0]["image"] = "mariadb"
+    assert copies_for("bilbo", "immich/db", wants("ghcr.io/immich-app/postgres:14"), [old]) == []
+    assert len(copies_for("bilbo", "immich/db", wants("docker.io/library/mariadb:11"), [old])) == 1
+    del old.data["mounts"][0]["image"]  # an archive from before images were noted
+    assert len(copies_for("bilbo", "immich/db", wants("postgres"), [old])) == 1
+
+
+def test_data_of_two_managed_dirs_is_restored_from_both() -> None:
+    mounts = (("/config", "app"), ("/db", "DB_DIR:app"))
+    state = NodeState.of("bilbo", Service("app", ("app", "DB_DIR:app"), mounts=mounts))
+    config = archived("bilbo", "app-1", "app", [("app", "/config", "app")])
+    database = replace(
+        archived("bilbo", "app-1", "DB_DIR:app", [("app", "/db", "DB_DIR:app")]), root="/nvme/db"
+    )
+    (copy,) = copies_for("bilbo", "app", state, [config, database])
+    assert dict(zip(copy.entries, copy.roots, strict=True)) == {
+        ("app-1", "app"): ROOT,
+        ("app-1", "DB_DIR:app"): "/nvme/db",
+    }

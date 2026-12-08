@@ -182,7 +182,7 @@ UP = NodeRuntime(start=frozenset({NEW.name}), running=frozenset({OLD.name}))
 
 def work(
     tmp_path: Path,
-    moves: tuple[tuple[Move, str, str], ...] = (),
+    moves: tuple[Move, ...] = (),
     node: str = "cirdan",
     services: tuple[str, ...] = ("plex",),
     archive: tuple[str, ...] = ("sonarr",),
@@ -285,7 +285,7 @@ def test_a_failure_undoes_every_step_in_reverse(tmp_path: Path) -> None:
 
 def test_moves_stop_every_stack_and_are_undone(tmp_path: Path) -> None:
     move = Move("cirdan", DATA, "plexms", "plex", f"{APPDATA}/plexms", f"{APPDATA}/plex", ("plex",))
-    moves = ((move, f"{APPDATA}/plexms", f"{APPDATA}/plex"),)
+    moves = (move,)
     node = FakeNode(fail="swap-in")
     with pytest.raises(ApplyError):
         run(node, work(tmp_path, moves))
@@ -602,7 +602,7 @@ RENAME = Move(
 def renamed(tmp_path: Path) -> NodeWork:
     return work(
         tmp_path,
-        moves=((RENAME, RENAME.source, RENAME.target),),
+        moves=(RENAME,),
         services=("pg",),
         archive=("volume:docker_db",),
         reason="renamed",
@@ -996,7 +996,7 @@ def test_originals_are_not_deleted_when_commit_or_record_fails(tmp_path: Path) -
 
 def test_data_move_clears_stale_target_only_with_replace_stale(tmp_path: Path) -> None:
     move = Move("cirdan", DATA, "plexms", "plex", f"{APPDATA}/plexms", f"{APPDATA}/plex", ("plex",))
-    moves = ((move, f"{APPDATA}/plexms", f"{APPDATA}/plex"),)
+    moves = (move,)
 
     node = FakeNode()
     node.states = {"plex": "data"}
@@ -1324,3 +1324,31 @@ def test_migrate_into_a_symlink_to_an_empty_folder_fills_it(
     assert sent == [(f"{APPDATA}/plex", "/ssd/plex", "")]
     assert not any(call.startswith("move") for call in target.calls)
     assert any(call.startswith("helper /ssd/plex") for call in target.calls) is bool(fail)
+
+
+def test_a_closed_terminal_does_not_stop_the_rollback(tmp_path: Path) -> None:
+    node = FakeNode(fail="homelab-cirdan up")
+    started: list[bool] = []
+
+    def say(text: str) -> None:
+        if node.rolling_back:
+            raise OSError(5, "Input/output error")
+
+    executor = Executor(say, wait=5, on_rollback=lambda: started.append(True))
+    with pytest.raises(OSError):  # from the failed step's own line
+        executor.run({"cirdan": node}, [work(tmp_path)], Plan())  # type: ignore[dict-item]
+    assert executor.rolled_back and started == [True]
+    assert f"swap-out {HOME} docker-compose.yml" in node.calls
+
+
+def test_a_restore_takes_each_entry_from_its_own_root(tmp_path: Path) -> None:
+    entries = (("app-1", "plex"), ("appdb-1", "plexdb"))
+    restore = Restore(
+        "plex", "cirdan", "cirdan", "1", APPDATA, entries, roots=(APPDATA, "/nvme/db")
+    )
+    node = FakeNode()
+    run(node, work(tmp_path, archive=()), plan=Plan(operations=(restore,)))
+    assert [call for call in node.calls if call.startswith("move ")][:2] == [
+        f"move {APPDATA}/.labctl/archive/app-1 {APPDATA}/plex",
+        f"move /nvme/db/.labctl/archive/appdb-1 {APPDATA}/plexdb",
+    ]

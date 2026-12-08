@@ -27,7 +27,7 @@ from labctl.checks import (
 from labctl.compose import reduce_config
 from labctl.envfile import CompiledEnv
 from labctl.layout import archive_path
-from labctl.moves import APPDATA, DATA, Move
+from labctl.moves import APPDATA, DATA, HOME, Move
 from labctl.planner import Add, Migrate, Restore, Update
 from labctl.remote import Remote
 from labctl.state import NodeState, Service, key_label
@@ -215,6 +215,14 @@ def test_root_move_onto_existing_data_blocks(fake_probe: FakeProbe) -> None:
             "2026-03-02)",
         )
     ]
+
+
+def test_a_root_moved_back_to_where_it_is_does_not_block(fake_probe: FakeProbe) -> None:
+    home = Move("cirdan", HOME, "/a", "/b", "/a", "/b")
+    back = Move("cirdan", "APPDATA_DIR", "/a/app", "/a/app", "/b/app", "/a/app")
+    for path in ("/a", "/a/app"):
+        fake_probe["cirdan"][path] = PathInfo("dir", 10, WHEN, device="1")
+    assert check_paths([], DESIRED, RECORDED, moves=[home, back])[0] == []
 
 
 def test_rename_onto_existing_data_needs_replace_stale(fake_probe: FakeProbe) -> None:
@@ -470,6 +478,7 @@ def test_missing_devices_block_and_present_devices_pass(fake_probe: FakeProbe) -
                             "devices": [
                                 {"source": "/dev/dri", "target": "/dev/dri", "permissions": "rwm"},
                                 "/dev/net/tun:/dev/net/tun",
+                                {"source": "nvidia.com/gpu=all", "target": "nvidia.com/gpu=all"},
                             ],
                         }
                     }

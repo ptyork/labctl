@@ -62,7 +62,7 @@ def validate_cmd(nodes: tuple[str, ...], fix: bool = False, **kwargs: Any) -> No
                 unused = checked.unused_env
                 if menu.confirm(
                     f"Remove {', '.join(unused)} from nodes/{checked.node}/node.env?",
-                    default=True,
+                    default=False,
                     title=f"Unused Variables: {checked.node}",
                     header=(
                         f"These entries in nodes/{checked.node}/node.env are not referenced "

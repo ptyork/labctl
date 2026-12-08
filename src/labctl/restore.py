@@ -72,6 +72,7 @@ class Copy:
     entries: tuple[tuple[str, str], ...]  # (entry, data key on the target)
     size: int | None
     symlink_only: bool = False
+    roots: tuple[str, ...] = ()  # each entry's root, when they are not all in ``root``
 
     def describe(self) -> str:
         at = f"{self.stamp[:4]}-{self.stamp[4:6]}-{self.stamp[6:8]} {self.stamp[9:11]}:"
@@ -175,6 +176,8 @@ def copies_for(
         for mount in mounts if isinstance(mounts, list) else []:
             if not isinstance(mount, dict) or mount.get("service") != wanted.name:
                 continue
+            if not wanted.same_app(str(mount.get("stack", "")), str(mount.get("image", ""))):
+                continue
             target = str(mount.get("target", ""))
             if target not in want:
                 continue
@@ -186,10 +189,11 @@ def copies_for(
                 groups.setdefault((item.node, item.stamp), []).append((item, key, same_stack))
     copies: list[tuple[bool, Copy]] = []
     for (source, stamp), pairs in groups.items():
-        entries = sorted({(item.entry, key) for item, key, _ in pairs})
-        if len({entry for entry, _ in entries}) != len(entries):
+        placed = sorted({(item.entry, key, item.root) for item, key, _ in pairs})
+        items = {(item.root, item.entry): item for item, _, _ in pairs}
+        if len(items) != len(placed):
             continue  # one entry would go to two places
-        items = {item.entry: item for item, _, _ in pairs}
+        roots = tuple(root for _, _, root in placed)
         sizes = [item.size for item in items.values()]
         first = next(iter(items.values()))
         same_stack = any(flag for _, _, flag in pairs)
@@ -204,11 +208,12 @@ def copies_for(
                     stamp,
                     first.reason,
                     first.root,
-                    tuple(entries),
+                    tuple((entry, key) for entry, key, _ in placed),
                     sum(size for size in sizes if size is not None)
                     if any(size is not None for size in sizes)
                     else None,
                     symlink_only=symlink_only,
+                    roots=roots if len(set(roots)) > 1 else (),
                 ),
             )
         )
@@ -360,6 +365,7 @@ def plan_restores(
                 copy.entries,
                 copy.reason,
                 copy.size,
+                copy.roots,
             )
         )
     return Restores(

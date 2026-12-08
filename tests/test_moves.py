@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import json
+from dataclasses import replace
+
+import pytest
+
 from labctl.moves import (
     APPDATA,
     DATA,
@@ -553,3 +558,21 @@ def test_ambiguous_new_stacks_with_same_service_name_conflict_unless_stack_match
         )
         in plan.operations
     )
+
+
+@pytest.mark.parametrize("target", ["frodo", "bilbo"])
+def test_another_app_s_database_is_not_taken_over(target: str) -> None:
+    def db(stack: str, image: str) -> Service:
+        config = json.dumps({"image": image})
+        return replace(_stacked(stack, "db", var_lib_pg=f"{stack}/db"), config=config)
+
+    def plan(image: str) -> MovePlan:
+        have = {"frodo": NodeState.of("frodo", db("nextcloud", "mariadb:11"))}
+        have.setdefault(target, NodeState.of(target))
+        want = {node: NodeState.of(node) for node in have}
+        want[target] = NodeState.of(target, db("immich", image))
+        return plan_moves(want, have, dirs_for(*want), dirs_for(*have))
+
+    other, same = plan("ghcr.io/immich-app/postgres:14"), plan("mariadb:12")
+    assert not other.moves and not any(other.aliases.values())
+    assert same.moves or any(same.aliases.values())

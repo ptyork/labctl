@@ -254,8 +254,8 @@ def test_node_name_and_host_ip_sentinels_resolve_in_bundle(repo: Settings, tmp_p
     assert desired.env.placeholders == ()
 
 
-def test_uses_dotenv_as_env_file_follows_includes(tmp_path: Path) -> None:
-    from labctl.bundle import _uses_dotenv_as_env_file
+def test_dotenv_as_env_file_is_found_through_includes(tmp_path: Path) -> None:
+    from labctl.bundle import _vars_by_name
 
     write(
         tmp_path,
@@ -265,5 +265,23 @@ def test_uses_dotenv_as_env_file_follows_includes(tmp_path: Path) -> None:
             "clean.yml": "services:\n  ok:\n    image: nginx\n    env_file: apps/other.env\n",
         },
     )
-    assert _uses_dotenv_as_env_file(tmp_path, ["docker-compose.yml"]) is True
-    assert _uses_dotenv_as_env_file(tmp_path, ["clean.yml"]) is False
+    assert _vars_by_name(tmp_path, ["docker-compose.yml"]) is None
+    assert _vars_by_name(tmp_path, ["clean.yml"]) == set()
+
+
+@needs_docker
+def test_variables_used_without_a_reference_are_not_unused(repo: Settings, tmp_path: Path) -> None:
+    env = (settings_env := repo.nodes_dir / "frodo" / "node.env").read_text()
+    names = ("TZ", "MAPPED", "ARG", "MY_SECRET", "MY_CONFIG", "COMPOSE_PROFILES", "LEFTOVER")
+    settings_env.write_text(env.rstrip() + "\n" + "".join(f"{name}=x\n" for name in names))
+    desired = resolve(
+        repo,
+        tmp_path,
+        {
+            "app.yml": "include: [part.yml]\nservices:\n  web: {image: x, environment: [TZ, A=b]}\n"
+            "secrets: {s: {environment: MY_SECRET}}\nconfigs: {c: {environment: MY_CONFIG}}\n",
+            "part.yml": "services:\n  built:\n    build: {context: ., args: [ARG]}\n"
+            "    environment: {MAPPED: }\n",
+        },
+    )
+    assert set(desired.env.unused_vars) & set(names) == {"LEFTOVER"}

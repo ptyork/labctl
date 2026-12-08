@@ -27,7 +27,7 @@ from dataclasses import dataclass, field, replace
 from itertools import permutations
 from pathlib import PurePosixPath
 
-from labctl.state import Dirs, NodeState, Service, is_volume, key_root_and_rel, overlaps, under
+from labctl.state import Dirs, NodeState, Service, data_spec, is_volume, overlaps, under
 
 HOME, APPDATA, DATA, VOLUME = "DEPLOY_DIR", "APPDATA_DIR", "data", "volume"
 
@@ -147,6 +147,7 @@ def plan_moves(
         if have is None:
             continue
         new_dirs = desired_dirs[node]
+        roots: list[Move] = []
         if node in recorded_dirs:
             roots, conflict = root_moves(node, recorded_dirs[node], new_dirs)
             moves += roots
@@ -163,24 +164,13 @@ def plan_moves(
             if is_volume(old) or is_volume(new):
                 moves.append(Move(node, VOLUME, old, new, old, new, services))
                 continue
-            src_dirs = new_dirs
-            src_base, src_rel = key_root_and_rel(src_dirs, old)
-            if old_dirs is not None:
-                old_var = old.split(":", 1)[0] if ":" in old else ""
-                if old_var and old_var not in dict(new_dirs.roots):
-                    src_base, src_rel = key_root_and_rel(old_dirs, old)
-            dst_base, dst_rel = key_root_and_rel(new_dirs, new)
-            moves.append(
-                Move(
-                    node,
-                    DATA,
-                    old,
-                    new,
-                    str(PurePosixPath(src_base) / src_rel),
-                    str(PurePosixPath(dst_base) / dst_rel),
-                    services,
-                )
-            )
+            # Where the old root had it, after the root moves.
+            source, target = data_spec(old_dirs or new_dirs, old), data_spec(new_dirs, new)
+            for move in roots:
+                if not move.carried:
+                    source = rebase(source, move.source, move.target)
+            if source != target:  # else only its key changes
+                moves.append(Move(node, DATA, old, new, source, target, services))
         if renames:
             rewritten[node] = _rewrite(have, {old: new for old, new, _ in renames})
 
@@ -262,7 +252,8 @@ def _simulate(node: str, order: list[tuple[str, str, str]]) -> list[Move] | None
 
 def same_node_pairs(want: NodeState, have: NodeState) -> list[tuple[str, str]]:
     """``(old_key, new_key)`` pairs for services staying on one node: exact key matches first,
-    then 1-to-1 matches of unmatched keys sharing the same compose service name (restacked)."""
+    then 1-to-1 matches of unmatched keys sharing the same compose service name and image
+    (restacked)."""
     exact = sorted(want.services.keys() & have.services.keys())
     pairs = [(key, key) for key in exact]
     removed = sorted(have.services.keys() - want.services.keys())
@@ -275,7 +266,10 @@ def same_node_pairs(want: NodeState, have: NodeState) -> list[tuple[str, str]]:
         add_by_name.setdefault(want.services[key].name, []).append(key)
     for name in sorted(rem_by_name.keys() & add_by_name.keys()):
         if len(rem_by_name[name]) == 1 and len(add_by_name[name]) == 1:
-            pairs.append((rem_by_name[name][0], add_by_name[name][0]))
+            (old,), (new,) = rem_by_name[name], add_by_name[name]
+            before = have.services[old]
+            if want.services[new].same_app(before.stack, before.image):
+                pairs.append((old, new))
     return pairs
 
 
@@ -435,13 +429,15 @@ def _cross_node(
         staying = desired[source].services if source in desired else {}
         for old_key in removed_on.get(source, ()):
             before = have.services[old_key]
-            # Candidate targets: newly added services on other nodes with the same compose name.
+            # Candidate targets: newly added services on other nodes with the same compose name
+            # and, in another stack, the same image.
             raw_matches = [
                 (target, new_key)
                 for target in sorted(desired)
                 if target != source
                 for new_key in added_on.get(target, ())
                 if desired[target].services[new_key].name == before.name
+                and desired[target].services[new_key].same_app(before.stack, before.image)
             ]
             # If any newly added service shares the exact same stack name, prefer those.
             if before.stack:

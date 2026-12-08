@@ -881,6 +881,9 @@ def _previous(
                     other_key
                     for other_key in removed_on.get(other, ())
                     if had.services[other_key].name == service.name
+                    and service.same_app(
+                        had.services[other_key].stack, had.services[other_key].image
+                    )
                 ]
                 if leaving:
                     pick = next(

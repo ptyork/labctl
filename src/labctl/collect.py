@@ -518,7 +518,7 @@ def read_remote(
         return NodeRead(node, error=str(exc))
     if not on_node.exists:
         return NodeRead(node, on_node, home, moved_from)
-    dirs = on_node.applied.dirs if on_node.applied else desired.dirs
+    dirs = on_node.applied.dirs.labelled_like(desired.dirs) if on_node.applied else desired.dirs
     folder = workdir / f"{node}.current" / (PurePosixPath(home).name or "docker")
     try:
         fetch_stack_files(remote, home, on_node, desired.top_level, folder)
@@ -593,7 +593,7 @@ def _collect_remote(
     applied = on_node.applied
     state = found.state or NodeState.of(node)
     view.recorded = state
-    view.recorded_dirs = applied.dirs if applied else desired.dirs
+    view.recorded_dirs = applied.dirs.labelled_like(desired.dirs) if applied else desired.dirs
     view.recorded_secrets = found.recorded_secrets
     view.gone = tuple(sorted(set(on_node.projects) - set(state.stacks)))
 
@@ -713,13 +713,12 @@ def _collect_baseline(
             address=applied.info.host_ip,
         )
         resolved = [(then.state.stacks[name], config) for name, config in then.configs.items()]
-        view.recorded = reduce_stacks(
-            node, resolved, applied.info.dirs, running=applied.info.stacks_up
-        )
+        dirs = applied.info.dirs.labelled_like(view.desired.dirs)
+        view.recorded = reduce_stacks(node, resolved, dirs, running=applied.info.stacks_up)
     except (RepoError, ComposeError, EnvError, OSError) as exc:
         result.errors.append(f"{node}: cannot rebuild {applied.tag}: {exc}")
         return
-    view.recorded_dirs = applied.info.dirs
+    view.recorded_dirs = dirs
     behind = _behind(repo, applied.commit, result.base)
     view.source = "tag"
     view.detail = f"{why}; as of {applied.tag} ({applied.commit[:7]}{behind}); drift not checked"

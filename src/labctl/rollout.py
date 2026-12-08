@@ -53,6 +53,12 @@ def _trap_termination() -> Iterator[None]:
             signal.signal(sig, handler)
 
 
+def _ignore_hangup() -> None:
+    """During a rollback, a closing terminal is ignored (_trap_termination restores SIGHUP)."""
+    if hasattr(signal, "SIGHUP") and threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+
 @dataclass(frozen=True)
 class Applied:
     """
@@ -182,6 +188,7 @@ def roll_out(
                     tree=tree,
                     commit_with=lambda: commit_applied(repo, tree, base, message, say),
                     progress=progress,
+                    on_rollback=_ignore_hangup,
                     sizes=sizes,
                     symlinks=symlinks,
                     verify_files=verify_files,

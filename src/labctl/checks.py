@@ -657,7 +657,7 @@ def _move_findings(
         elif src is not None and not src.has_data:
             what = "cannot be inspected" if src.kind == "unreadable" else f"is {src.kind}"
             found.append(Finding(Level.WARN, move.node, label, f"{source} {what}: nothing to move"))
-        if dst is None:
+        if dst is None or source == target:  # the same: an earlier move takes it, this one back
             continue
         if dst.kind in ("broken", "other", "file"):
             found.append(
@@ -1309,7 +1309,8 @@ def _devices(desired: Desired, service: str) -> list[str]:
             source = device.split(":", 1)[0]
         else:
             source = None
-        if isinstance(source, str) and source and source not in sources:
+        # Not a path: a CDI device (nvidia.com/gpu=all), which Docker looks up itself.
+        if isinstance(source, str) and source.startswith("/") and source not in sources:
             sources.append(source)
     return sources
 

@@ -274,7 +274,9 @@ def resolve_desired(
     managed_dirs = read_managed_dirs(nodes_dir)
     required_vars = ("DEPLOY_DIR", *managed_dirs)
     shared, node_vars = read_sources(nodes_dir, node)
-    check_unused = not baseline and not broken and not _uses_dotenv_as_env_file(staging, kept)
+    by_name = None if baseline or broken else _vars_by_name(staging, kept)
+    if by_name is not None:  # compose itself reads COMPOSE_* (COMPOSE_PROFILES) from .env
+        all_referenced |= by_name | {name for name in node_vars if name.startswith("COMPOSE_")}
     env = compile_env(
         node,
         shared,
@@ -286,7 +288,7 @@ def resolve_desired(
         host_ip=(lambda: address or PLACEHOLDER_PREFIX + HOST_IP)
         if baseline or offline
         else lambda: host_ip(node_remote(node)),
-        all_referenced=[*sorted(all_referenced), *required_vars] if check_unused else None,
+        all_referenced=[*sorted(all_referenced), *required_vars] if by_name is not None else None,
     )
     # One-time local writes of answers given at the prompt.
     if env.new_node_vars:
@@ -581,13 +583,24 @@ def compose_variables(location: Location, *files: str) -> list[str]:
     return compose_variable_sets(location, *files)[0]
 
 
-def _uses_dotenv_as_env_file(bundle: Path, files: Iterable[str]) -> bool:
-    """Whether any compose file (or included/extended file) mounts ``.env`` as an ``env_file``.
+def _bare_names(section: Any) -> set[str]:
+    """The names in an ``environment:`` or ``args:`` that take their value from .env (``- TZ``)."""
+    if isinstance(section, dict):
+        return {str(name) for name, value in section.items() if value is None}
+    if isinstance(section, list):
+        return {item for item in section if isinstance(item, str) and "=" not in item}
+    return set()
 
-    When a service passes ``.env`` directly via ``env_file``, Compose ``--variables`` cannot tell
-    which keys the container reads at runtime, so unused-variable detection is skipped for that
-    node.
+
+def _vars_by_name(bundle: Path, files: Iterable[str]) -> set[str] | None:
+    """Variables the compose files (and those they include or extend) use without ``${}``, which
+    Compose ``--variables`` does not list: bare ``environment`` and build ``args`` names, and the
+    ``environment`` a secret or config is read from.
+
+    None when a service has ``.env`` itself as an ``env_file``: it may read any of them, so
+    unused-variable detection is skipped for that node.
     """
+    names: set[str] = set()
     visited: set[str] = set()
     pending = [posixpath.normpath(name) for name in files]
     while pending:
@@ -607,10 +620,18 @@ def _uses_dotenv_as_env_file(bundle: Path, files: Iterable[str]) -> bool:
         parent = posixpath.dirname(rel)
         for inc in include_paths(path.read_text(encoding="utf-8", errors="replace")):
             pending.append(posixpath.normpath(posixpath.join(parent, inc)))
+        for section in ("configs", "secrets"):
+            declared = data.get(section)
+            for entry in (declared if isinstance(declared, dict) else {}).values():
+                if isinstance(entry, dict) and isinstance(entry.get("environment"), str):
+                    names.add(entry["environment"])
         services = data.get("services")
         for service in (services if isinstance(services, dict) else {}).values():
             if not isinstance(service, dict):
                 continue
+            names |= _bare_names(service.get("environment"))
+            build = service.get("build")
+            names |= _bare_names(build.get("args") if isinstance(build, dict) else None)
             extends = service.get("extends")
             if isinstance(extends, dict) and isinstance(extends.get("file"), str):
                 pending.append(posixpath.normpath(posixpath.join(parent, extends["file"])))
@@ -624,10 +645,9 @@ def _uses_dotenv_as_env_file(bundle: Path, files: Iterable[str]) -> bool:
                         entries.append(item)
                     elif isinstance(item, dict) and isinstance(item.get("path"), str):
                         entries.append(item["path"])
-            for entry in entries:
-                if posixpath.normpath(posixpath.join(parent, entry)) == ".env":
-                    return True
-    return False
+            if any(posixpath.normpath(posixpath.join(parent, e)) == ".env" for e in entries):
+                return None
+    return names
 
 
 def _build_bundle(lab_config: Path, node_dir: Path, bundle: Path) -> list[str]:

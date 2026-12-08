@@ -331,3 +331,40 @@ def test_node_add_with_multiple_managed_dirs_and_shared_default(
     sam_env = (repo.root / "nodes/samwise/node.env").read_text()
     assert "APPDATA_DIR=/mnt/ssd/app\n" in sam_env
     assert "DB_DIR=/mnt/nvme/db\n" in sam_env
+
+
+APP, DB = ("APPDATA_DIR", "/srv/app"), ("DB_DIR", "/nvme/db")
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "moved"),
+    [
+        ([APP], [("DATA_DIR", "/new/app")], [("/srv/app", "/new/app")]),  # renamed and moved
+        ([APP], [("DATA_DIR", "/srv/app")], []),  # renamed
+        ([APP, DB], [DB, APP], []),  # reordered
+        ([APP, DB], [APP, ("PG_DIR", "/nvme/db")], []),  # a second one renamed
+        ([APP], [DB, APP], []),  # a new primary one
+        ([APP, DB], [APP], []),  # no longer managed
+        ([APP, DB], [DB], []),
+        ([APP, DB], [APP, ("DB_DIR", "/ssd/db")], [("/nvme/db", "/ssd/db")]),
+    ],
+)
+def test_renamed_or_reordered_managed_dirs_keep_track_of_the_data(
+    old: list[tuple[str, str]], new: list[tuple[str, str]], moved: list[tuple[str, str]]
+) -> None:
+    """The same services, whose compose files follow the variables to their new paths."""
+    before, after = Dirs.from_managed("/d", old), Dirs.from_managed("/d", new)
+    labelled = before.labelled_like(after)
+
+    def state(dirs: Dirs, paths: list[str]) -> NodeState:
+        volumes = [{"type": "bind", "source": p, "target": f"/m{i}"} for i, p in enumerate(paths)]
+        config = {"name": "s", "services": {"app": {"image": "x", "volumes": volumes}}}
+        return reduce_config("n", config, dirs)
+
+    was = [f"{path}/x" for _, path in old]
+    now = [next((p.replace(a, b) for a, b in moved if p.startswith(a)), p) for p in was]
+    plan = plan_moves(
+        {"n": state(after, now)}, {"n": state(labelled, was)}, {"n": after}, {"n": labelled}
+    )
+    assert not plan.conflicts
+    assert [(m.source, m.target) for m in plan.moves] == moved
