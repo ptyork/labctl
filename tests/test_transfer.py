@@ -208,7 +208,6 @@ def test_large_running_migrate_uses_two_pass_online_precopy(
             delete: bool = False,
             whole_file: bool = False,
             checksum_since: int | None = None,
-            copy_dest: Any = (),
             bytes_total: int | None = None,
             on_progress: Any = None,
         ) -> transfer.SyncResult:
@@ -224,7 +223,7 @@ def test_large_running_migrate_uses_two_pass_online_precopy(
                 )
             events.append(
                 f"sync(whole={whole_file},delete={delete},since={checksum_since},"
-                f"copy_dest={list(copy_dest)},total={bytes_total})"
+                f"total={bytes_total})"
             )
             return transfer.SyncResult(500 * 1024**2, files_checked=100, files_transferred=100)
 
@@ -257,9 +256,9 @@ def test_large_running_migrate_uses_two_pass_online_precopy(
 
     # Pass 1 happened BEFORE stopping heimdall; Pass 2 delta + targeted checksum happened AFTER!
     assert events[:3] == [
-        f"sync(whole=True,delete=False,since=None,copy_dest=[],total={transfer.PRECOPY_THRESHOLD})",
+        f"sync(whole=True,delete=False,since=None,total={transfer.PRECOPY_THRESHOLD})",
         "compose stop heimdall",
-        "sync(whole=False,delete=True,since=1699999998,copy_dest=[],total=None)",
+        "sync(whole=False,delete=True,since=1699999998,total=None)",
     ]
     # All migration steps live in the dedicated migrate section in chronological order, and
     # downtime is reported in the final summary.
@@ -272,10 +271,10 @@ def test_large_running_migrate_uses_two_pass_online_precopy(
 
 
 @pytest.mark.parametrize("cow", [True, False])
-def test_archive_reuse_chooses_cow_clone_vs_copy_dest_and_logs_skips(
+def test_archive_reuse_clones_on_cow_and_skips_non_cow(
     cow: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """CoW targets run parallel reflink clone; non-CoW targets pass rsync --copy-dest."""
+    """CoW targets run parallel reflink clone; non-CoW targets skip archive reuse cleanly."""
     sync_calls: list[dict[str, Any]] = []
     messages: list[str] = []
 
@@ -315,17 +314,19 @@ def test_archive_reuse_chooses_cow_clone_vs_copy_dest_and_logs_skips(
         "skipping archive oldapp-20261101-090000 (removed, not migrated)" in m for m in messages
     )
     pass1 = sync_calls[0]
-    assert pass1["bytes_total"] is None  # archive reuse: ETA tracks file progress
     if cow:
         assert any(c.startswith("clone ") for c in target_node.calls)
         assert pass1["delete"] is True
-        assert pass1["copy_dest"] == []
+        assert pass1["bytes_total"] is None  # CoW restore: ETA tracks entry progress
         assert any("restore archive (heimdall): 10 files (reflink)" in m for m in messages)
     else:
         assert not any(c.startswith("clone ") for c in target_node.calls)
         assert pass1["delete"] is False
-        assert pass1["copy_dest"] == [("heimdall", "heimdall-20261201-100000")]
-        assert any("reusing archive via rsync --copy-dest (heimdall)" in m for m in messages)
+        assert pass1["bytes_total"] == transfer.PRECOPY_THRESHOLD  # full network transfer
+        assert any(
+            "skipping archive reuse (heimdall): filesystem does not support CoW reflinks" in m
+            for m in messages
+        )
 
 
 @needs_docker

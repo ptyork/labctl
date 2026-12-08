@@ -755,46 +755,15 @@ class DirectRsync:
         session: DirectSession,
         src_spec: str,
         src_paths: Sequence[str],
-        dst_spec: str = "",
     ) -> None:
         self.session = session
         self.src_spec = src_spec
         self.src_paths = tuple(src_paths)
-        self.dst_spec = dst_spec
 
     def source_epoch(self) -> int:
         """Current Unix timestamp on ``source`` (used for targeted Pass 2 checksum re-check)."""
         out = self.session.source.run_script("date +%s").strip()
         return int(out) if out.isdigit() else int(time.time())
-
-    @contextmanager
-    def _copy_dest_dir(self, entries: Sequence[tuple[str, str]]) -> Iterator[str]:
-        """Create a temporary symlink dir on target for ``rsync --copy-dest`` (non-CoW reuse)."""
-        if not entries or not self.dst_spec:
-            yield ""
-            return
-        ref_rel = f".labctl/incoming/.ref-{secrets.token_hex(8)}"
-        target_node = node_module.Node(self.session.target)
-        args = [f"{src}={entry}" for src, entry in entries]
-        setup = """\
-set -eu
-ref="$1"; shift
-mkdir -p "/x/$ref"
-for spec in "$@"; do
-  src_key="${spec%%=*}"
-  entry="${spec#*=}"
-  mkdir -p "$(dirname "/x/$ref/$src_key")"
-  ln -s "/dst/.labctl/archive/$entry" "/x/$ref/$src_key"
-done
-"""
-        target_node.helper(self.dst_spec, setup, ref_rel, *args)
-        try:
-            yield f"/dst/{ref_rel}"
-        finally:
-            try:
-                target_node.helper(self.dst_spec, 'rm -rf -- "/x/$1"', ref_rel)
-            except node_module.NodeError:
-                pass
 
     def sync(
         self,
@@ -802,7 +771,6 @@ done
         delete: bool = False,
         whole_file: bool = False,
         checksum_since: int | None = None,
-        copy_dest: Sequence[tuple[str, str]] = (),
         bytes_total: int | None = None,
         on_progress: RsyncProgressCallback | None = None,
     ) -> SyncResult:
@@ -811,141 +779,134 @@ done
         rsh = shlex.join(s.ssh_options("/key"))
         dst_path = f"/dst/{s.dst_folder}/" if s.dst_folder else "/dst/"
         dest = f"{s.target_user}@{s.connect_host}:{dst_path}"
-        with self._copy_dest_dir(copy_dest) as ref_path:
-            flags = [
-                "-aHAX",
-                "--numeric-ids",
-                "--sparse",
-                "--no-inc-recursive",
-                "--info=progress2,flist2,name2",
-            ]
-            if whole_file:
-                flags.append("--whole-file")
-            if delete:
-                flags.append("--delete")
-            if ref_path:
-                flags.append(f"--copy-dest={ref_path}")
-            if self.src_paths:
-                flags.append("-R")
-                src_args = ["--", *self.src_paths]
-            else:
-                src_args = ["./"]
-            rsync_cmd = ["stdbuf", "-o0", "rsync", *flags, "-e", rsh, *src_args, dest]
-            awk_cmd = ["awk", "-v", "RS=[\\r\\n]", _RSYNC_PROGRESS_AWK]
-            pipeline = f"{shlex.join(rsync_cmd)} | {shlex.join(awk_cmd)}"
+        flags = [
+            "-aHAX",
+            "--numeric-ids",
+            "--sparse",
+            "--no-inc-recursive",
+            "--info=progress2,flist2,name2",
+        ]
+        if whole_file:
+            flags.append("--whole-file")
+        if delete:
+            flags.append("--delete")
+        if self.src_paths:
+            flags.append("-R")
+            src_args = ["--", *self.src_paths]
+        else:
+            src_args = ["./"]
+        rsync_cmd = ["stdbuf", "-o0", "rsync", *flags, "-e", rsh, *src_args, dest]
+        awk_cmd = ["awk", "-v", "RS=[\\r\\n]", _RSYNC_PROGRESS_AWK]
+        pipeline = f"{shlex.join(rsync_cmd)} | {shlex.join(awk_cmd)}"
 
-            script_lines = ["set -euo pipefail", "cd /src", pipeline]
-            if checksum_since is not None:
-                # Re-verify files modified during Pass 1 with --checksum to prevent same-second
-                # mtime torn-read races on active databases (typically only a handful of files).
-                find_targets = shlex.join(self.src_paths) if self.src_paths else "."
-                check_cmd = shlex.join(
-                    [
-                        "rsync",
-                        "-aHAX",
-                        "--numeric-ids",
-                        "--sparse",
-                        "--checksum",
-                        "--from0",
-                        "--files-from=$files",
-                        "-e",
-                        rsh,
-                        ".",
-                        dest,
-                    ]
-                ).replace("'--files-from=$files'", '--files-from="$files"')
-                script_lines += [
-                    "files=$(mktemp)",
-                    "trap 'rm -f \"$files\"' EXIT",
-                    f'find {find_targets} -type f -newermt "@{checksum_since}" -print0 > "$files"',
-                    f'if [ -s "$files" ]; then {check_cmd}; fi',
+        script_lines = ["set -euo pipefail", "cd /src", pipeline]
+        if checksum_since is not None:
+            # Re-verify files modified during Pass 1 with --checksum to prevent same-second
+            # mtime torn-read races on active databases (typically only a handful of files).
+            find_targets = shlex.join(self.src_paths) if self.src_paths else "."
+            check_cmd = shlex.join(
+                [
+                    "rsync",
+                    "-aHAX",
+                    "--numeric-ids",
+                    "--sparse",
+                    "--checksum",
+                    "--from0",
+                    "--files-from=$files",
+                    "-e",
+                    rsh,
+                    ".",
+                    dest,
                 ]
-            inner = "\n".join(script_lines) + "\n"
-            docker_cmd = [
-                "docker",
-                "run",
-                "--rm",
-                "--network",
-                "host",
-                "-v",
-                f"{self.src_spec}:/src:ro",
-                "-v",
-                f"{s.src_tmp}:/key:ro",
-                docker.helper_image(s.source.host),
-                "bash",
-                "-c",
-                inner,
+            ).replace("'--files-from=$files'", '--files-from="$files"')
+            script_lines += [
+                "files=$(mktemp)",
+                "trap 'rm -f \"$files\"' EXIT",
+                f'find {find_targets} -type f -newermt "@{checksum_since}" -print0 > "$files"',
+                f'if [ -s "$files" ]; then {check_cmd}; fi',
             ]
-            argv = s.source.argv(shlex.join(docker_cmd))
-            logger.debug("direct rsync %s -> %s (%s)", s.source.host, s.target.host, self.src_spec)
-            proc = subprocess.Popen(
-                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-            )
-            out_chunks: list[str] = []
-            err_chunks: list[str] = []
-            state = [TransferProgress(bytes_total=bytes_total)]
+        inner = "\n".join(script_lines) + "\n"
+        docker_cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "host",
+            "-v",
+            f"{self.src_spec}:/src:ro",
+            "-v",
+            f"{s.src_tmp}:/key:ro",
+            docker.helper_image(s.source.host),
+            "bash",
+            "-c",
+            inner,
+        ]
+        argv = s.source.argv(shlex.join(docker_cmd))
+        logger.debug("direct rsync %s -> %s (%s)", s.source.host, s.target.host, self.src_spec)
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+        state = [TransferProgress(bytes_total=bytes_total)]
 
-            def drain_rsync() -> None:
-                assert proc.stdout is not None
-                fd = proc.stdout.fileno()
-                buf = ""
-                last_emit = 0.0
-                dirty = False
-                while True:
-                    raw = os.read(fd, 4096)
-                    if not raw:
-                        break
-                    text = raw.decode(errors="replace")
-                    out_chunks.append(text)
-                    buf += text
-                    parts = re.split(r"[\r\n]", buf)
-                    buf = parts.pop()
-                    now = time.monotonic()
-                    for part in parts:
-                        updated = parse_rsync_progress(part, state[0])
-                        if updated is not None:
-                            state[0] = updated
-                            dirty = True
-                    if (
-                        dirty
-                        and on_progress is not None
-                        and (now - last_emit >= _PROGRESS_INTERVAL)
-                    ):
-                        last_emit = now
-                        dirty = False
-                        on_progress(state[0])
-                if buf:
-                    updated = parse_rsync_progress(buf, state[0])
+        def drain_rsync() -> None:
+            assert proc.stdout is not None
+            fd = proc.stdout.fileno()
+            buf = ""
+            last_emit = 0.0
+            dirty = False
+            while True:
+                raw = os.read(fd, 4096)
+                if not raw:
+                    break
+                text = raw.decode(errors="replace")
+                out_chunks.append(text)
+                buf += text
+                parts = re.split(r"[\r\n]", buf)
+                buf = parts.pop()
+                now = time.monotonic()
+                for part in parts:
+                    updated = parse_rsync_progress(part, state[0])
                     if updated is not None:
                         state[0] = updated
                         dirty = True
-                if dirty and on_progress is not None:
+                if dirty and on_progress is not None and (now - last_emit >= _PROGRESS_INTERVAL):
+                    last_emit = now
+                    dirty = False
                     on_progress(state[0])
+            if buf:
+                updated = parse_rsync_progress(buf, state[0])
+                if updated is not None:
+                    state[0] = updated
+                    dirty = True
+            if dirty and on_progress is not None:
+                on_progress(state[0])
 
-            t_out = threading.Thread(target=drain_rsync, daemon=True)
-            t_err = threading.Thread(
-                target=_stream_stderr,
-                args=(proc.stderr, err_chunks, lambda _: None, None),
-                daemon=True,
-            )
-            t_out.start()
-            t_err.start()
-            t_out.join()
-            t_err.join()
-            code = proc.wait()
-            if proc.stdout:
-                proc.stdout.close()
-            if proc.stderr:
-                proc.stderr.close()
-            if code:
-                errors = _clean_errors("".join(err_chunks) + "\n" + "".join(out_chunks))
-                raise RemoteError(f"rsync {s.source.host} → {s.target.host} failed: {errors}")
-            final = state[0]
-            return SyncResult(
-                bytes_transferred=final.bytes_done,
-                files_checked=final.files_total or final.files_done,
-                files_transferred=final.files_transferred,
-            )
+        t_out = threading.Thread(target=drain_rsync, daemon=True)
+        t_err = threading.Thread(
+            target=_stream_stderr,
+            args=(proc.stderr, err_chunks, lambda _: None, None),
+            daemon=True,
+        )
+        t_out.start()
+        t_err.start()
+        t_out.join()
+        t_err.join()
+        code = proc.wait()
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+        if code:
+            errors = _clean_errors("".join(err_chunks) + "\n" + "".join(out_chunks))
+            raise RemoteError(f"rsync {s.source.host} → {s.target.host} failed: {errors}")
+        final = state[0]
+        return SyncResult(
+            bytes_transferred=final.bytes_done,
+            files_checked=final.files_total or final.files_done,
+            files_transferred=final.files_transferred,
+        )
 
 
 @contextmanager
@@ -964,4 +925,4 @@ def open_direct_rsync(
         if session is None:
             yield None
             return
-        yield DirectRsync(session, src_spec, src_paths, dst_spec)
+        yield DirectRsync(session, src_spec, src_paths)

@@ -722,11 +722,10 @@ class Executor:
         keys_copied = False
 
         # Large migrates: direct rsync with a deterministic staging dir (resumable on interrupt).
-        # Archives with reason=="migrated" are reused without mutating the archive:
-        #   - CoW filesystems (ZFS/btrfs/XFS): parallel reflink clone into staging, then rsync
-        #   - Non-CoW filesystems (ext4): single-pass rsync --copy-dest against the archive
-        # When services are running on source, Pass 1 runs online before stopping and Pass 2 syncs
-        # only the delta.
+        # Archives with reason=="migrated" are reused via parallel CoW reflink on CoW filesystems
+        # (ZFS/btrfs/XFS) without mutating the archive; non-CoW filesystems (ext4) stream straight
+        # over the network instead of doubling local disk I/O and space. When services are running
+        # on source, Pass 1 runs online before stopping and Pass 2 syncs only the delta.
         if keys and keys_size >= PRECOPY_THRESHOLD:
             sig = hashlib.sha256(",".join(sorted(keys)).encode()).hexdigest()[:12]
             sync_staging = f".labctl/incoming/sync-{op.source}-{sig}"
@@ -747,11 +746,11 @@ class Executor:
                             section,
                             f"resuming staged transfer ({', '.join(reuse.resumed)})",
                         )
-                    copy_dest: list[tuple[str, str]] = []
+                    restored = False
                     if reuse.reused:
                         reused_names = ", ".join(dst_k for _, dst_k, _ in reuse.reused)
-                        clone_specs = [(src_k, entry) for src_k, _, entry in reuse.reused]
                         if reuse.cow:
+                            clone_specs = [(src_k, entry) for src_k, _, entry in reuse.reused]
                             target.log(f"restore archive ({reused_names})")
                             with self.steps.step(
                                 section, f"restore archive ({reused_names})"
@@ -764,24 +763,24 @@ class Executor:
                                     on_progress=self._clone_progress(restore_step, started),
                                 )
                                 restore_step.result = f"{human_count(cloned)} files (reflink)"
+                            restored = True
                         else:
                             self.steps.info(
                                 section,
-                                f"reusing archive via rsync --copy-dest ({reused_names})",
+                                f"skipping archive reuse ({reused_names}): "
+                                "filesystem does not support CoW reflinks",
                             )
-                            copy_dest = clone_specs
-                    # When reusing an archive or resuming, transferred bytes will be a fraction of
-                    # total size; leave bytes_total unset so ETA tracks file progress accurately.
-                    known_total = None if (reuse.reused or reuse.resumed) else (keys_size or None)
+                    # When restoring from archive or resuming, transferred bytes will be a fraction
+                    # of total size; leave bytes_total unset so ETA tracks entry progress.
+                    known_total = None if (restored or reuse.resumed) else (keys_size or None)
                     if running_stacks:
                         target.log(f"pre-copy {label}")
                         t0 = rsync_ch.source_epoch()
                         with self.steps.step(section, "pre-copy") as step:
                             started = time.monotonic()
                             pre = rsync_ch.sync(
-                                delete=bool(reuse.reused and reuse.cow),
+                                delete=restored,
                                 whole_file=True,
-                                copy_dest=copy_dest,
                                 bytes_total=known_total,
                                 on_progress=self._rsync_progress(step, started, "direct"),
                             )
@@ -839,7 +838,6 @@ class Executor:
                             res = rsync_ch.sync(
                                 delete=True,
                                 whole_file=True,
-                                copy_dest=copy_dest,
                                 bytes_total=known_total,
                                 on_progress=self._rsync_progress(step, started, "direct"),
                             )
