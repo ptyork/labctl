@@ -60,22 +60,22 @@ def settings_list(node: str | None) -> None:
     rows: list[tuple[str, str]] = []
     for setting in SETTINGS.values():
         if setting.name in values:
-            shown = f"{escape(values[setting.name])} [dim](local)[/]"
+            shown = f"{escape(values[setting.name])} (local)"
         elif setting.default:
-            shown = f"{escape(setting.default)} [dim](default)[/]"
+            shown = f"{escape(setting.default)} (default)"
         else:
-            shown = "[dim](unset)[/]"
+            shown = "(unset)"
         rows.append((setting.name, shown))
     if repo is not None and shared is not None:
         if shared.managed_dirs:
-            shown = f"{escape(', '.join(shared.managed_dirs))} [dim](repo)[/]"
+            shown = f"{escape(', '.join(shared.managed_dirs))} (repo)"
         else:
-            shown = f"{escape(', '.join(DEFAULT_MANAGED_DIRS))} [dim](default)[/]"
+            shown = f"{escape(', '.join(DEFAULT_MANAGED_DIRS))} (default)"
         rows.append(("managed_dirs", shown))
         if shared.ssh_user:
-            rows.append(("ssh_user", f"{escape(shared.ssh_user)} [dim](repo)[/]"))
+            rows.append(("ssh_user", f"{escape(shared.ssh_user)} (repo)"))
         else:
-            rows.append(("ssh_user", "[dim](unset)[/]"))
+            rows.append(("ssh_user", "(unset)"))
     width = max(len(name) for name, _ in rows)
     for name, shown in rows:
         console.print(f"{name.ljust(width)}  {shown}", highlight=False)
@@ -89,17 +89,17 @@ def _list_node(node: str) -> None:
     local_helper = repo.helper_image or SETTINGS["helper_image"].default
     rows: list[tuple[str, str]] = []
     if own.ssh_user:
-        rows.append(("ssh_user", f"{escape(own.ssh_user)} [dim](node)[/]"))
+        rows.append(("ssh_user", f"{escape(own.ssh_user)} (node)"))
     elif shared.ssh_user:
-        rows.append(("ssh_user", f"{escape(shared.ssh_user)} [dim](inherited)[/]"))
+        rows.append(("ssh_user", f"{escape(shared.ssh_user)} (inherited)"))
     else:
-        rows.append(("ssh_user", "[dim](unset)[/]"))
+        rows.append(("ssh_user", "(unset)"))
     if own.helper_image:
-        rows.append(("helper_image", f"{escape(own.helper_image)} [dim](node)[/]"))
+        rows.append(("helper_image", f"{escape(own.helper_image)} (node)"))
     elif shared.helper_image:
-        rows.append(("helper_image", f"{escape(shared.helper_image)} [dim](inherited)[/]"))
+        rows.append(("helper_image", f"{escape(shared.helper_image)} (inherited)"))
     else:
-        rows.append(("helper_image", f"{escape(local_helper)} [dim](default)[/]"))
+        rows.append(("helper_image", f"{escape(local_helper)} (default)"))
     width = max(len(name) for name, _ in rows)
     for name, shown in rows:
         console.print(f"{name.ljust(width)}  {shown}", highlight=False)
@@ -238,31 +238,25 @@ def settings_edit() -> None:
         entries: list[tuple[str, str, str]] = []  # (key, label, display)
         for setting in SETTINGS.values():
             shown = (
-                f"{escape(values[setting.name])} [dim](local)[/]"
+                f"{escape(values[setting.name])} (local)"
                 if setting.name in values
-                else f"{escape(setting.default)} [dim](default)[/]"
+                else f"{escape(setting.default)} (default)"
                 if setting.default
-                else "[dim](unset)[/]"
+                else "(unset)"
             )
             entries.append((setting.name, setting.name, shown))
         if repo is not None and shared is not None:
             dirs = shared.managed_dirs or DEFAULT_MANAGED_DIRS
             tag = "(repo)" if shared.managed_dirs else "(default)"
-            entries.append(
-                ("managed_dirs", "managed_dirs", f"{escape(', '.join(dirs))} [dim]{tag}[/]")
-            )
-            ssh_shown = (
-                f"{escape(shared.ssh_user)} [dim](repo)[/]"
-                if shared.ssh_user
-                else "[dim](unset)[/]"
-            )
+            entries.append(("managed_dirs", "managed_dirs", f"{escape(', '.join(dirs))} {tag}"))
+            ssh_shown = f"{escape(shared.ssh_user)} (repo)" if shared.ssh_user else "(unset)"
             entries.append(("ssh_user", "ssh_user", ssh_shown))
             nodes = _safe_node_names(repo)
             overrides = sum(1 for n in nodes if _has_override(repo.nodes_dir, n))
             suffix = f" ({overrides} with overrides)" if overrides else ""
-            entries.append(("nodes", "nodes", f"{len(nodes)} nodes{suffix} [dim](repo)[/]"))
+            entries.append(("nodes", "nodes", f"{len(nodes)} nodes{suffix} (repo)"))
         secret_count = len(Secrets.load(secrets_file()).entries())
-        entries.append(("secrets", "secrets", f"{secret_count} secrets [dim](local)[/]"))
+        entries.append(("secrets", "secrets", f"{secret_count} secrets (local)"))
 
         options = menu.rows([(label, shown) for _, label, shown in entries])
         action, index = menu.choose_action(
@@ -302,7 +296,7 @@ def _edit_managed_dirs(nodes_dir: Path) -> None:
         shared = read_shared_node_config(nodes_dir)
         current = list(shared.managed_dirs or DEFAULT_MANAGED_DIRS)
         options = [
-            f"[bold]{escape(name)}[/]  [dim](primary)[/]"
+            f"[bold]{escape(name)}[/]  (primary)"
             if i == 0 and len(current) > 1
             else f"[bold]{escape(name)}[/]"
             for i, name in enumerate(current)
@@ -426,16 +420,16 @@ def _edit_single_node(repo: Settings, node: str) -> None:
         ssh_display = (
             escape(own.ssh_user)
             if own.ssh_user
-            else f"{escape(shared.ssh_user)} [dim](inherited)[/]"
+            else f"{escape(shared.ssh_user)} (inherited)"
             if shared.ssh_user
-            else "[dim](unset)[/]"
+            else "(unset)"
         )
         helper_display = (
             escape(own.helper_image)
             if own.helper_image
-            else f"{escape(shared.helper_image)} [dim](inherited)[/]"
+            else f"{escape(shared.helper_image)} (inherited)"
             if shared.helper_image
-            else f"{escape(local_helper)} [dim](default)[/]"
+            else f"{escape(local_helper)} (default)"
         )
         entries = [("ssh_user", ssh_display), ("helper_image", helper_display)]
         action, index = menu.choose_action(
@@ -562,7 +556,7 @@ def _node_summary(nodes_dir: Path, node: str) -> str:
         for k, v in (("ssh_user", own.ssh_user), ("helper_image", own.helper_image))
         if v
     ]
-    return ", ".join(parts) if parts else "[dim](defaults)[/]"
+    return ", ".join(parts) if parts else "(defaults)"
 
 
 def _has_override(nodes_dir: Path, node: str) -> bool:

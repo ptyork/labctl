@@ -57,7 +57,7 @@ def choose_action(
     is ``None`` when ``options`` is empty), or ``(None, None)`` on Esc.
     """
     empty = not options
-    choices = [f"[dim]{escape(empty_label)}[/]"] if empty else list(options)
+    choices = [escape(empty_label)] if empty else list(options)
     clamped = 0 if empty else max(0, min(selected, len(choices) - 1))
     triggered: list[tuple[str, int | None]] = []
 
