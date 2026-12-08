@@ -564,10 +564,8 @@ def _add_node_dialog(repo: Settings, others: list[str]) -> None:
         answer = menu.run_dialog(
             "Add Node",
             fields,
-            header=(
-                "Tab/Shift+Tab move between fields. Leave SSH User and Docker Helper Image "
-                "blank to use defaults."
-            ),
+            header="Leave SSH User and Docker Helper Image blank to use defaults.",
+            footer="Tab/Shift+Tab navigate • y/n toggle • Enter confirm • Esc cancel",
             width=menu.SETTINGS_WIDTH,
         )
         if answer is None:

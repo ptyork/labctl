@@ -69,12 +69,12 @@ _DIALOG_STYLES: dict[str, Any] = {
     "header_style": SECONDARY,
     "footer_style": VALUE,
     "error_style": "bold bright_white on dark_red",
-    "active_control_background": "bright_white on deep_sky_blue4",
+    "active_control_background": "deep_sky_blue4",
     "show_control_separator": False,
 }
 _DIALOG_INPUT_STYLES: dict[str, Any] = {
     "show_border": False,
-    "prompt_style": "bold bright_cyan",
+    "prompt_style": "bold bright_white",
     "prompt_char": ": ",
     "prompt_char_style": VALUE,
     "input_style": VALUE,
@@ -258,20 +258,20 @@ def choose_dir(
     initial: str,
     *,
     header: str = "",
+    footer: str = "↑/↓ navigate • Enter open dir • SELECT to choose • Esc cancel",
     width: int | None = SETTINGS_WIDTH,
 ) -> Path | None:
     start = Path(initial).expanduser() if initial else Path.home()
     while not start.is_dir() and start != start.parent:
         start = start.parent
-    instructions = "Enter opens a directory; choose SELECT to use it."
-    full_header = f"{header}\n{instructions}" if header else instructions
     control = FileChooser(
         initial_path=start,
         choose_dirs=True,
         exclude_hidden=True,
         console=console,
         title_text=title,
-        header_text=_header(full_header),
+        header_text=_header(header),
+        footer_text=footer or None,
         width=_box_width(width),
         styles=_CHOOSER_STYLES,
     )
@@ -296,6 +296,7 @@ def run_dialog(
     fields: Sequence[FormField],
     *,
     header: str = "",
+    footer: str = "",
     width: int | None = SETTINGS_WIDTH,
 ) -> dict[str, str | bool] | None:
     """Bordered multi-field form dialog (Tab/Shift+Tab between fields, then Save or Cancel)."""
@@ -303,6 +304,7 @@ def run_dialog(
         console=console,
         title_text=title,
         header_text=_header(header),
+        footer_text=footer or None,
         width=_box_width(width),
         styles=_DIALOG_STYLES,
     )

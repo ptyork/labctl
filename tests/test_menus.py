@@ -217,8 +217,49 @@ def test_run_dialog_with_real_get_rich_dialog(press: Keys, monkeypatch: pytest.M
             menu.FormField("imp", "Import running stacks?", is_bool=True, default_bool=True),
         ],
         header="Test description",
+        footer="Tab/Shift+Tab navigate • y/n toggle • Enter confirm • Esc cancel",
     )
     assert res == {"deploy": "/srv/docker", "imp": False}
+
+
+def test_choose_dir_and_run_dialog_place_instructions_in_footer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_fc: dict[str, object] = {}
+    orig_fc = menu.FileChooser
+
+    def spy_fc(*args: object, **kwargs: object) -> object:
+        seen_fc.update(kwargs)
+        ctrl = orig_fc(*args, **kwargs)  # type: ignore[arg-type]
+        monkeypatch.setattr(ctrl, "run", lambda *a, **kw: None)
+        return ctrl
+
+    monkeypatch.setattr(menu, "FileChooser", spy_fc)
+    assert menu.choose_dir("Lab Config", str(tmp_path), header="Lab config directory.") is None
+    assert seen_fc["header_text"] == "Lab config directory.\n"
+    assert "SELECT" in str(seen_fc["footer_text"])
+
+    seen_dlg: dict[str, object] = {}
+    orig_dlg = menu.Dialog
+
+    def spy_dlg(*args: object, **kwargs: object) -> object:
+        seen_dlg.update(kwargs)
+        ctrl = orig_dlg(*args, **kwargs)  # type: ignore[arg-type]
+        monkeypatch.setattr(ctrl, "run", lambda *a, **kw: None)
+        return ctrl
+
+    monkeypatch.setattr(menu, "Dialog", spy_dlg)
+    assert (
+        menu.run_dialog(
+            "Node",
+            [menu.FormField("name", "Name")],
+            header="Description only.",
+            footer="Custom dialog footer",
+        )
+        is None
+    )
+    assert seen_dlg["header_text"] == "Description only.\n"
+    assert seen_dlg["footer_text"] == "Custom dialog footer"
 
 
 def test_add_node_dialog_adds_node_in_one_dialog(
