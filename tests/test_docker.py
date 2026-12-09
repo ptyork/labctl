@@ -10,22 +10,19 @@ RUN = ["docker", "run", "--rm"]
 
 
 def test_data_leaves_as_a_tar_from_a_read_only_mount() -> None:
-    assert docker.tar_out("/srv/appdata", "plex", "tautulli") == [
-        *RUN, "-v", "/srv/appdata:/src:ro", docker.HELPER,
-        "tar", "-C", "/src", *KEPT, "-cpf", "-", "--", "plex", "tautulli",
-    ]  # fmt: skip
+    command = docker.tar_out_hashed("/srv/appdata", "plex", "tautulli")
+    assert command[:6] == [*RUN, "-v", "/srv/appdata:/src:ro", docker.HELPER]
+    assert command[-3:] == ["--", "plex", "tautulli"]
+    assert f'tar -C /src {" ".join(KEPT)} -cpf - "$@" | tee "$f"\n' in command[8]
     # Nothing named: everything in it (a volume, or one directory).
-    assert docker.tar_out("homelab-frodo_db")[-3:] == ["-cpf", "-", "."]
+    assert docker.tar_out_hashed("homelab-frodo_db")[-1] == "."
 
 
 def test_data_arrives_with_ownership_kept() -> None:
-    into = [*RUN, "-i", "-v", "homelab-bilbo_db:/dst", docker.HELPER]
-    assert docker.tar_in("homelab-bilbo_db") == [*into, "tar", "-C", "/dst", *KEPT, "-xpf", "-"]
-    # Into a folder under it, made first: a migrate's staging folder.
-    extract = 'mkdir -p "/dst/$1" && tar -C "/dst/$1" ' + " ".join(KEPT) + " -xpf -"
-    assert docker.tar_in("/srv/appdata", ".labctl/incoming/x")[-5:] == [
-        "sh", "-c", extract, "sh", ".labctl/incoming/x",
-    ]  # fmt: skip
+    command = docker.tar_in_hashed("/srv/appdata", ".labctl/incoming/x")
+    assert command[:7] == [*RUN, "-i", "-v", "/srv/appdata:/dst", docker.HELPER]
+    assert f'tar -C "$dst" {" ".join(KEPT)} -xpf -\n' in command[9]
+    assert command[-1] == ".labctl/incoming/x"
 
 
 def test_the_helper_mounts_one_directory_or_volume() -> None:
@@ -66,8 +63,8 @@ def test_configured_helper_image_applies_to_all_helper_commands() -> None:
     )
     assert "samwise/debian:slim" in docker.helper("/srv/appdata", "true", node="samwise")
     assert "samwise/debian:slim" in docker.copy("/srv/a", "/srv/b", node="samwise")
-    assert "samwise/debian:slim" in docker.tar_out("/srv/appdata", node="samwise")
-    assert "samwise/debian:slim" in docker.tar_in("/srv/appdata", node="samwise")
+    assert "samwise/debian:slim" in docker.tar_out_hashed("/srv/appdata", node="samwise")
+    assert "samwise/debian:slim" in docker.tar_in_hashed("/srv/appdata", node="samwise")
     assert "global/debian:slim" in docker.helper("/srv/appdata", "true", node="frodo")
     assert "shared/debian:slim" in docker.helper("/srv/appdata", "true", node="unknown")
 

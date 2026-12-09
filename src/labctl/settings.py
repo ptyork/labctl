@@ -294,16 +294,7 @@ def read_node_override(nodes_dir: Path, node: str) -> NodeConfig:
 
 def read_node_config(nodes_dir: Path, node: str) -> NodeConfig:
     """A node's labctl config: nodes/_shared/node.toml overridden by nodes/<node>/node.toml."""
-    shared_str, managed_dirs = _read_node_toml_raw(
-        node_config_file(nodes_dir, "_shared"), "_shared", shared=True
-    )
-    own_str, _ = _read_node_toml_raw(node_config_file(nodes_dir, node), node, shared=False)
-    merged = {**shared_str, **own_str}
-    return NodeConfig(
-        ssh_user=merged.get("ssh_user", ""),
-        helper_image=merged.get("helper_image", ""),
-        managed_dirs=managed_dirs,
-    )
+    return node_configs(nodes_dir, [node])[node]
 
 
 def write_node_config(nodes_dir: Path, node: str, config: NodeConfig) -> None:

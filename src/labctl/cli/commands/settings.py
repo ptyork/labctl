@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import click
 from rich.markup import escape
@@ -52,7 +54,11 @@ from labctl.settings import (
 from labctl.validate import check_new_node
 
 _REPO_KEYS = ("managed_dirs", "ssh_user")
-_NODE_KEYS = ("ssh_user", "helper_image")
+# A node's settings in node.toml: what is wrong with a value ("": nothing).
+_NODE_KEYS: dict[str, Callable[[str], str]] = {
+    "ssh_user": ssh_user_problem,
+    "helper_image": helper_image_problem,
+}
 
 
 def _val(text: str) -> str:
@@ -75,30 +81,36 @@ def settings_list(node: str | None) -> None:
     if node:
         _list_node(node)
         return
-    values = read_config(config_file())
-    repo = _try_settings()
-    shared = _try_shared(repo)
-    rows: list[tuple[str, str]] = []
+    shared = _try_shared(_try_settings())
+    _print_rows([(key, shown) for key, _, shown in _lab_rows(read_config(config_file()), shared)])
+
+
+def _lab_rows(
+    values: Mapping[str, str], shared: NodeConfig | None, tag: Callable[[str], str] = _tag
+) -> list[tuple[str, str, str]]:
+    """(key, label, value as shown) of each setting in labctl.toml and nodes/_shared/node.toml."""
+    rows: list[tuple[str, str, str]] = []
     for setting in SETTINGS.values():
         if setting.name in values:
             shown = _val(values[setting.name])
         elif setting.is_image:
-            shown = _tag("(default)")
+            shown = tag("(default)")
         elif setting.default:
-            shown = f"{_val(setting.default)} {_tag('(default)')}"
+            shown = f"{_val(setting.default)} {tag('(default)')}"
         else:
-            shown = _tag("(unset)")
-        rows.append((setting.name, shown))
-    if repo is not None and shared is not None:
-        if shared.managed_dirs:
-            shown = _val(", ".join(shared.managed_dirs))
-        else:
-            shown = f"{_val(', '.join(DEFAULT_MANAGED_DIRS))} {_tag('(default)')}"
-        rows.append(("managed_dirs", shown))
-        if shared.ssh_user:
-            rows.append(("ssh_user", _val(shared.ssh_user)))
-        else:
-            rows.append(("ssh_user", _tag("(unset)")))
+            shown = tag("(unset)")
+        rows.append((setting.name, setting.label or setting.name, shown))
+    if shared is not None:
+        dirs = _val(", ".join(shared.managed_dirs or DEFAULT_MANAGED_DIRS))
+        if not shared.managed_dirs:
+            dirs += f" {tag('(default)')}"
+        rows.append(("managed_dirs", "Managed Directories", dirs))
+        ssh_user = _val(shared.ssh_user) if shared.ssh_user else tag("(unset)")
+        rows.append(("ssh_user", "SSH User", ssh_user))
+    return rows
+
+
+def _print_rows(rows: list[tuple[str, str]]) -> None:
     width = max(len(name) for name, _ in rows)
     for name, shown in rows:
         console.print(f"{name.ljust(width)}  {shown}", highlight=False)
@@ -106,27 +118,37 @@ def settings_list(node: str | None) -> None:
 
 def _list_node(node: str) -> None:
     repo = _require_settings()
-    _check_node_exists(repo, node)
-    shared = read_shared_node_config(repo.nodes_dir)
-    own = read_node_override(repo.nodes_dir, node)
     rows: list[tuple[str, str]] = []
-    if own.ssh_user:
-        rows.append(("ssh_user", _val(own.ssh_user)))
-    elif shared.ssh_user:
-        rows.append(("ssh_user", f"{_val(shared.ssh_user)} {_tag('(inherited)')}"))
-    else:
-        rows.append(("ssh_user", _tag("(unset)")))
-    if own.helper_image:
-        rows.append(("helper_image", _val(own.helper_image)))
-    elif shared.helper_image:
-        rows.append(("helper_image", f"{_val(shared.helper_image)} {_tag('(inherited)')}"))
-    elif repo.helper_image:
-        rows.append(("helper_image", f"{_val(repo.helper_image)} {_tag('(inherited)')}"))
-    else:
-        rows.append(("helper_image", _tag("(default)")))
-    width = max(len(name) for name, _ in rows)
-    for name, shown in rows:
-        console.print(f"{name.ljust(width)}  {shown}", highlight=False)
+    for key in _NODE_KEYS:
+        own, inherited = _node_value(repo, node, key)
+        if own:
+            shown = _val(own)
+        elif inherited:
+            shown = f"{_val(inherited)} {_tag('(inherited)')}"
+        else:
+            shown = _tag("(default)" if key in SETTINGS else "(unset)")
+        rows.append((key, shown))
+    _print_rows(rows)
+
+
+def _node_config(repo: Settings, node: str, key: str) -> NodeConfig:
+    """What node.toml of ``node`` (or _shared) itself sets; ``key`` must be a node setting."""
+    if node != "_shared":
+        _check_node_exists(repo, node)
+    if key not in _NODE_KEYS:
+        raise click.ClickException(
+            f"Unknown node setting '{key}'. Node settings: {', '.join(_NODE_KEYS)}"
+        )
+    if node == "_shared":
+        return read_shared_node_config(repo.nodes_dir)
+    return read_node_override(repo.nodes_dir, node)
+
+
+def _node_value(repo: Settings, node: str, key: str) -> tuple[str, str]:
+    """(the node's own value, the one it inherits from _shared or labctl.toml)."""
+    own: str = getattr(_node_config(repo, node, key), key)
+    shared: str = getattr(read_shared_node_config(repo.nodes_dir), key)
+    return own, shared or (repo.helper_image if key == "helper_image" else "")
 
 
 @settings_cmd.command(name="get")
@@ -135,39 +157,15 @@ def _list_node(node: str) -> None:
 def settings_get(name: str, node: str | None) -> None:
     """Print a setting's effective value. Exits 1 when it is unset with no default."""
     key = _normalize(name)
-    if node:
-        repo = _require_settings()
-        _check_node_exists(repo, node)
-        if key not in _NODE_KEYS:
-            raise click.ClickException(
-                f"Unknown node setting '{name}'. Node settings: {', '.join(_NODE_KEYS)}"
-            )
-        shared = read_shared_node_config(repo.nodes_dir)
-        own = read_node_override(repo.nodes_dir, node)
-        if key == "ssh_user":
-            value = own.ssh_user or shared.ssh_user
-        else:
-            value = (
-                own.helper_image
-                or shared.helper_image
-                or repo.helper_image
-                or SETTINGS["helper_image"].default
-            )
-        if not value:
-            click.echo(f"{key} is not set for {node}", err=True)
-            sys.exit(1)
-        click.echo(value)
-        return
-    if key == "managed_dirs":
-        repo = _require_settings()
-        for item in repo.managed_dirs:
+    if key == "managed_dirs" and not node:
+        for item in _require_settings().managed_dirs:
             click.echo(item)
         return
-    if key == "ssh_user":
-        repo = _require_settings()
-        value = read_shared_node_config(repo.nodes_dir).ssh_user
+    if node or key == "ssh_user":
+        own, inherited = _node_value(_require_settings(), node or "_shared", key)
+        value = own or inherited or (SETTINGS[key].default if key in SETTINGS else "")
         if not value:
-            click.echo("ssh_user is not set", err=True)
+            click.echo(f"{key} is not set{f' for {node}' if node else ''}", err=True)
             sys.exit(1)
         click.echo(value)
         return
@@ -187,31 +185,23 @@ def settings_get(name: str, node: str | None) -> None:
 def settings_set(name: str, values: tuple[str, ...], node: str | None) -> None:
     """Set a setting's value (managed_dirs accepts multiple names or a comma-separated list)."""
     key = _normalize(name)
-    if node:
-        if len(values) != 1:
-            raise click.ClickException(f"{key} takes a single value")
-        _set_node_key(node, key, values[0])
-        return
-    if key == "managed_dirs":
+    if key == "managed_dirs" and not node:
         repo = _require_settings()
         parsed = parse_managed_dirs(values)
         problem = managed_dirs_problem(parsed)
         if problem:
             raise click.ClickException(problem)
-        shared = read_shared_node_config(repo.nodes_dir)
-        write_node_config(repo.nodes_dir, "_shared", replace(shared, managed_dirs=tuple(parsed)))
+        _save_dirs(repo.nodes_dir, parsed)
         path = node_config_file(repo.nodes_dir, "_shared")
         console.print(
             f"[green]✓[/] managed_dirs = {escape(', '.join(parsed))}, saved to {escape(str(path))}"
         )
         return
-    if key == "ssh_user":
-        if len(values) != 1:
-            raise click.ClickException("ssh_user takes a single value")
-        _set_node_key("_shared", "ssh_user", values[0])
-        return
     if len(values) != 1:
         raise click.ClickException(f"{key} takes a single value")
+    if node or key == "ssh_user":
+        _set_node_key(node or "_shared", key, values[0])
+        return
     setting = _setting(name)
     error = check_value(setting, values[0])
     if error:
@@ -225,8 +215,8 @@ def settings_set(name: str, values: tuple[str, ...], node: str | None) -> None:
 def settings_unset(name: str, node: str | None) -> None:
     """Clear a setting (reverting to its default or inherited value)."""
     key = _normalize(name)
-    if node:
-        _unset_node_key(node, key)
+    if node or key == "ssh_user":
+        _unset_node_key(node or "_shared", key)
         return
     if key == "managed_dirs":
         repo = _require_settings()
@@ -235,11 +225,8 @@ def settings_unset(name: str, node: str | None) -> None:
         if not shared.managed_dirs:
             click.echo(f"managed_dirs is not set in {path}", err=True)
             sys.exit(1)
-        write_node_config(repo.nodes_dir, "_shared", replace(shared, managed_dirs=()))
+        _save_dirs(repo.nodes_dir, ())
         console.print(f"[green]✓[/] managed_dirs reset to default in {escape(str(path))}")
-        return
-    if key == "ssh_user":
-        _unset_node_key("_shared", "ssh_user")
         return
     setting = _setting(name)
     path = config_file()
@@ -259,27 +246,8 @@ def settings_edit() -> None:
         values = read_config(path)
         repo = _try_settings()
         shared = _try_shared(repo)
-        entries: list[tuple[str, str, str]] = []  # (key, label, display)
-        for setting in SETTINGS.values():
-            if setting.name in values:
-                shown = _val(values[setting.name])
-            elif setting.is_image:
-                shown = _tag("(Default)")
-            elif setting.default:
-                shown = f"{_val(setting.default)} {_tag('(Default)')}"
-            else:
-                shown = _tag("(Unset)")
-            entries.append((setting.name, setting.label or setting.name, shown))
+        entries = _lab_rows(values, shared, tag=lambda text: _tag(text.title()))
         if repo is not None and shared is not None:
-            dirs = shared.managed_dirs or DEFAULT_MANAGED_DIRS
-            dirs_shown = (
-                _val(", ".join(dirs))
-                if shared.managed_dirs
-                else f"{_val(', '.join(dirs))} {_tag('(Default)')}"
-            )
-            entries.append(("managed_dirs", "Managed Directories", dirs_shown))
-            ssh_shown = _val(shared.ssh_user) if shared.ssh_user else _tag("(Unset)")
-            entries.append(("ssh_user", "SSH User", ssh_shown))
             nodes = _safe_node_names(repo)
             overrides = sum(1 for n in nodes if _has_override(repo.nodes_dir, n))
             suffix = f" ({overrides} with overrides)" if overrides else ""
@@ -319,6 +287,11 @@ def settings_edit() -> None:
             _edit_nodes_menu(repo)
         elif choice == "secrets":
             edit_secrets_menu(back_label="back")
+
+
+def _save_dirs(nodes_dir: Path, dirs: Sequence[str]) -> None:
+    shared = read_shared_node_config(nodes_dir)
+    write_node_config(nodes_dir, "_shared", replace(shared, managed_dirs=tuple(dirs)))
 
 
 def _edit_managed_dirs(nodes_dir: Path) -> None:
@@ -362,7 +335,7 @@ def _edit_managed_dirs(nodes_dir: Path) -> None:
             if added is None:
                 continue
             updated = [*current, added.strip()]
-            write_node_config(nodes_dir, "_shared", replace(shared, managed_dirs=tuple(updated)))
+            _save_dirs(nodes_dir, updated)
             selected = len(updated) - 1
             console.print(f"[green]✓[/] added {escape(added.strip())} to managed_dirs")
             continue
@@ -375,7 +348,7 @@ def _edit_managed_dirs(nodes_dir: Path) -> None:
                 continue
             removed = current[index]
             updated = [v for i, v in enumerate(current) if i != index]
-            write_node_config(nodes_dir, "_shared", replace(shared, managed_dirs=tuple(updated)))
+            _save_dirs(nodes_dir, updated)
             console.print(f"[green]✓[/] removed {escape(removed)} from managed_dirs")
             continue
         old = current[index]
@@ -392,7 +365,7 @@ def _edit_managed_dirs(nodes_dir: Path) -> None:
             continue
         updated = [*current]
         updated[index] = renamed.strip()
-        write_node_config(nodes_dir, "_shared", replace(shared, managed_dirs=tuple(updated)))
+        _save_dirs(nodes_dir, updated)
         console.print(f"[green]✓[/] renamed {escape(old)} → {escape(renamed.strip())}")
 
 
@@ -405,7 +378,7 @@ def _edit_shared_ssh_user(nodes_dir: Path, shared: NodeConfig) -> None:
             "Default SSH login user for all nodes (leave blank to use ~/.ssh/config). "
             "Saved to nodes/_shared/node.toml."
         ),
-        validators=[lambda v: (ssh_user_problem(v.strip()) or None) if v.strip() else None],
+        validators=[_optional("ssh_user")],
         width=menu.SETTINGS_WIDTH,
     )
     if new is None:
@@ -501,7 +474,7 @@ def _node_form_fields(
             "ssh_user",
             "SSH User",
             default=ssh_user,
-            validators=[_optional_ssh_validator],
+            validators=[_optional("ssh_user")],
         )
     )
     fields.append(
@@ -509,7 +482,7 @@ def _node_form_fields(
             "helper_image",
             "Docker Helper Image",
             default=helper_image,
-            validators=[_optional_helper_validator],
+            validators=[_optional("helper_image")],
         )
     )
     if include_import:
@@ -724,57 +697,29 @@ def _remove_node_interactive(repo: Settings, node: str) -> None:
 
 def _set_node_key(node: str, key: str, value: str) -> None:
     repo = _require_settings()
-    if node != "_shared":
-        _check_node_exists(repo, node)
-    if key not in _NODE_KEYS:
-        raise click.ClickException(
-            f"Unknown node setting '{key}'. Node settings: {', '.join(_NODE_KEYS)}"
-        )
-    cleaned = value.strip()
-    if key == "ssh_user":
-        problem = ssh_user_problem(cleaned)
-    else:
-        problem = helper_image_problem(cleaned)
+    current, cleaned = _node_config(repo, node, key), value.strip()
+    problem = _NODE_KEYS[key](cleaned)
     if problem:
         raise click.ClickException(problem)
-    current = (
-        read_shared_node_config(repo.nodes_dir)
-        if node == "_shared"
-        else read_node_override(repo.nodes_dir, node)
-    )
-    updated = (
-        replace(current, ssh_user=cleaned)
-        if key == "ssh_user"
-        else replace(current, helper_image=cleaned)
-    )
-    write_node_config(repo.nodes_dir, node, updated)
+    write_node_config(repo.nodes_dir, node, _with(current, key, cleaned))
     path = node_config_file(repo.nodes_dir, node)
     console.print(f"[green]✓[/] {key} = {escape(cleaned)}, saved to {escape(str(path))}")
 
 
 def _unset_node_key(node: str, key: str) -> None:
     repo = _require_settings()
-    if node != "_shared":
-        _check_node_exists(repo, node)
-    if key not in _NODE_KEYS:
-        raise click.ClickException(
-            f"Unknown node setting '{key}'. Node settings: {', '.join(_NODE_KEYS)}"
-        )
-    current = (
-        read_shared_node_config(repo.nodes_dir)
-        if node == "_shared"
-        else read_node_override(repo.nodes_dir, node)
-    )
+    current = _node_config(repo, node, key)
     path = node_config_file(repo.nodes_dir, node)
-    existing = current.ssh_user if key == "ssh_user" else current.helper_image
-    if not existing:
+    if not getattr(current, key):
         click.echo(f"{key} is not set in {path}", err=True)
         sys.exit(1)
-    updated = (
-        replace(current, ssh_user="") if key == "ssh_user" else replace(current, helper_image="")
-    )
-    write_node_config(repo.nodes_dir, node, updated)
+    write_node_config(repo.nodes_dir, node, _with(current, key, ""))
     console.print(f"[green]✓[/] {key} unset in {escape(str(path))}")
+
+
+def _with(config: NodeConfig, key: str, value: str) -> NodeConfig:
+    changed: dict[str, Any] = {key: value}
+    return replace(config, **changed)
 
 
 def _node_summary(nodes_dir: Path, node: str) -> str:
@@ -782,11 +727,7 @@ def _node_summary(nodes_dir: Path, node: str) -> str:
         own = read_node_override(nodes_dir, node)
     except SettingsError:
         return "[red](invalid node.toml)[/]"
-    parts = [
-        f"{k}={escape(v)}"
-        for k, v in (("ssh_user", own.ssh_user), ("helper_image", own.helper_image))
-        if v
-    ]
+    parts = [f"{key}={getattr(own, key)}" for key in _NODE_KEYS if getattr(own, key)]
     return _val(", ".join(parts)) if parts else _tag("(Defaults)")
 
 
@@ -795,7 +736,7 @@ def _has_override(nodes_dir: Path, node: str) -> bool:
         own = read_node_override(nodes_dir, node)
     except SettingsError:
         return False
-    return bool(own.ssh_user or own.helper_image)
+    return any(getattr(own, key) for key in _NODE_KEYS)
 
 
 def _path_validator(var: str, refs: tuple[str, ...]) -> menu.Validator:
@@ -805,14 +746,12 @@ def _path_validator(var: str, refs: tuple[str, ...]) -> menu.Validator:
     return check
 
 
-def _optional_ssh_validator(value: str) -> str | None:
-    cleaned = value.strip()
-    return (ssh_user_problem(cleaned) or None) if cleaned else None
+def _optional(key: str) -> menu.Validator:
+    def check(value: str) -> str | None:
+        cleaned = value.strip()
+        return (_NODE_KEYS[key](cleaned) or None) if cleaned else None
 
-
-def _optional_helper_validator(value: str) -> str | None:
-    cleaned = value.strip()
-    return (helper_image_problem(cleaned) or None) if cleaned else None
+    return check
 
 
 def _dir_validator(existing: list[str]) -> menu.Validator:

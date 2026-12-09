@@ -32,6 +32,7 @@ from labctl.state import (
     NodeState,
     Scope,
     Service,
+    is_former,
     is_volume,
     overlaps,
     service_name,
@@ -104,7 +105,7 @@ class Migrate:
 
     @property
     def archive(self) -> tuple[str, ...]:
-        return archived_keys(self.source_data)
+        return archived_keys(key for key in self.source_data if not is_former(key))
 
 
 @dataclass(frozen=True)
@@ -507,7 +508,8 @@ def _with_archives(
     """Attach archiving to removes whose data no service on that node uses any more.
 
     One remove per (data group, node) carries the archive; data still used on the node, or moving
-    away as part of a migrate, or an ``external: true`` volume, is left alone. Archived paths use
+    away as part of a migrate, in a directory no longer managed, or an ``external: true`` volume,
+    is left alone. Archived paths use
     the node's own names (``aliases`` maps a renamed service's keys back to them).
     """
     claimed: set[tuple[int, str]] = set()
@@ -527,7 +529,9 @@ def _with_archives(
                 names = aliases.get(op.node, {})
                 for k in group.keys_on(HAVE, op.node):
                     source_key = names.get(k, k)
-                    if is_volume(source_key) and volume_name(source_key) in ext:
+                    if is_former(source_key) or (
+                        is_volume(source_key) and volume_name(source_key) in ext
+                    ):
                         continue
                     collected.append(source_key)
             if collected:

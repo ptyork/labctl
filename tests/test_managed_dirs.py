@@ -16,7 +16,7 @@ from labctl.collect import Record
 from labctl.compose import reduce_config
 from labctl.moves import DATA, plan_moves, root_moves
 from labctl.node import Node
-from labctl.planner import Migrate, make_plan
+from labctl.planner import Migrate, Remove, make_plan
 from labctl.remote import Remote, Result
 from labctl.repo import TagInfo, parse_tag_message, tag_message
 from labctl.settings import (
@@ -368,3 +368,44 @@ def test_renamed_or_reordered_managed_dirs_keep_track_of_the_data(
     )
     assert not plan.conflicts
     assert [(m.source, m.target) for m in plan.moves] == moved
+
+
+@pytest.mark.parametrize(
+    "new", [None, "/srv/app/pgdata", "volume:s_pg"], ids=["removed", "moved", "to a volume"]
+)
+def test_data_in_a_dir_no_longer_managed_is_found_and_not_archived(new: str | None) -> None:
+    """DB_DIR leaves managed_dirs; another app has a folder of the same name in APPDATA_DIR."""
+    before, after = Dirs.from_managed("/d", [APP, DB]), Dirs.from_managed("/d", [APP])
+    labelled = before.labelled_like(after)
+    other = Service("other", ("pg/other",), mounts=(("/x", "pg/other"),))
+    have = Service("db", ("//nvme/db:pg",), mounts=(("/db", "//nvme/db:pg"),))
+    volume = {"type": "bind", "source": "/nvme/db/pg", "target": "/db"}
+    config = {"name": "", "services": {"db": {"image": "x", "volumes": [volume]}}}
+    assert reduce_config("n", config, labelled).services["db"].mounts == have.mounts
+
+    services = [other]
+    if new is not None:
+        key = new.removeprefix("/srv/app/")
+        volumes = ("s_pg",) if new.startswith("volume:") else ()
+        services.append(Service("db", () if volumes else (key,), volumes, mounts=(("/db", key),)))
+    want = {"n": NodeState.of("n", *services)}
+    recorded = {"n": NodeState.of("n", other, have)}
+    moves = plan_moves(want, recorded, {"n": after}, {"n": labelled})
+    plan = make_plan(want, recorded, move_plan=moves)
+    assert not plan.problems
+    assert [op.archive for op in plan.operations if isinstance(op, Remove)] == (
+        [()] if new is None else []
+    )
+    assert [data_spec(after, move.old) for move in plan.moves] == (
+        [] if new is None else ["/nvme/db/pg"]
+    )
+
+
+def test_a_dir_no_longer_managed_does_not_move_with_the_deploy_dir() -> None:
+    before = Dirs.from_managed("/d", [APP, ("DB_DIR", "/d/db")])
+    after = Dirs.from_managed("/e", [APP])
+    state = {"n": NodeState.of("n")}
+    plan = plan_moves(state, state, {"n": after}, {"n": before.labelled_like(after)})
+    assert [c.message for c in plan.conflicts] == [
+        "/d/db is no longer managed but moves with /d; do one per apply"
+    ]

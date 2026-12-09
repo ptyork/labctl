@@ -32,7 +32,7 @@ from labctl import docker
 from labctl import node as node_module
 from labctl.bundle import Desired
 from labctl.envfile import PLACEHOLDER_PREFIX
-from labctl.layout import archive_path
+from labctl.layout import ARCHIVE_DIR, archive_path
 from labctl.moves import DATA, VOLUME, Move, move_paths, where_now
 from labctl.planner import Add, Migrate, Operation, Remove, Restore, Update
 from labctl.remote import Remote, RemoteError, execute, node_remote
@@ -1205,11 +1205,9 @@ def describe(p: PathInfo) -> str:
 
 def _archive_prefix(desired: Desired, path: str) -> str:
     target = PurePosixPath(path)
-    for root in desired.dirs.root_paths:
-        if target.is_relative_to(root):
-            return archive_path(root, str(target.relative_to(root)))
-    root = desired.dirs.primary_root
-    return archive_path(root, str(target.relative_to(root)))
+    roots = desired.dirs.root_paths
+    root = next((r for r in roots if target.is_relative_to(r)), desired.dirs.primary_root)
+    return f"{root}/{ARCHIVE_DIR}/{target.relative_to(root)}"
 
 
 def _binds(desired: Desired, service: str) -> list[str]:

@@ -3,7 +3,7 @@ archived copy to restore."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
 from rich.markup import escape
 
@@ -43,7 +43,6 @@ def prompt_missing_vars(node: str, missing: Sequence[MissingVar]) -> dict[str, s
         menu.FormField(
             key=item.name,
             prompt=f"{item.name} (secret)" if item.secret else item.name,
-            default="" if item.secret else item.suggestion,
             validators=[_optional_absolute_path] if _is_path_var(item.name) else (),
         )
         for item in missing
@@ -75,38 +74,8 @@ def prompt_missing_vars(node: str, missing: Sequence[MissingVar]) -> dict[str, s
     return provided
 
 
-def prompt_value(node: str, name: str, secret: bool, suggestion: str) -> str | None:
-    """Ask for a missing variable. Esc skips it (the plan then reports it as missing)."""
-    where = "secrets.toml" if secret else f"nodes/{node}/node.env"
-    validators: list[Callable[[str], str | None]] = [_required]
-    if _is_path_var(name):
-        validators.append(_absolute_path)
-    answer = menu.edit_text(
-        f"Value for {name} on {node}",
-        suggestion,
-        header=f"{node}'s compose files use it and nothing sets it. Saved to {where}; Esc skips.",
-        validators=validators,
-    )
-    if answer is None:
-        console.print(f"[yellow]![/] {node}: {name} skipped")
-        return None
-    if secret:
-        console.print(f"[green]✓[/] {node}: {name} saved to {where}")
-    else:
-        console.print(f"[green]✓[/] {node}: {name} = {escape(answer)}, saved to {where}")
-    return answer
-
-
 def _is_path_var(name: str) -> bool:
     return name in REQUIRED_VARS or name.endswith(("_DIR", "_HOME", "_PATH"))
-
-
-def _required(value: str) -> str | None:
-    return None if value.strip() else "A value is required (Esc to skip)"
-
-
-def _absolute_path(value: str) -> str | None:
-    return None if value.startswith("/") else "Must be an absolute path on the node"
 
 
 def _optional_absolute_path(value: str) -> str | None:

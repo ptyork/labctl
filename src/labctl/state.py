@@ -110,10 +110,10 @@ class Dirs:
 
         names = dict(new.managed)
         managed = [(var, found[var]) for var in names if var in found]
-        # No longer managed: kept under a name of its own, unless it holds a root that still is.
+        # No longer managed: named by its path (see is_former), unless it holds one that still is.
         managed += [
-            (f"{var}_OLD" if var in names else var, path)
-            for var, path in left
+            (f"/{path}", path)
+            for _, path in left
             if not any(PurePosixPath(kept).is_relative_to(path) for kept in found.values())
         ]
         # Bare keys are the primary root's: a primary root new to the node takes part as it is.
@@ -265,10 +265,6 @@ class NodeState:
         """The compose service names of the stack's services, in name order."""
         return sorted(service.name for service in self.services.values() if service.stack == stack)
 
-    def service_keys_in(self, stack: str) -> list[str]:
-        """The service keys of the stack's services, in key order."""
-        return sorted(key for key, service in self.services.items() if service.stack == stack)
-
 
 @dataclass(frozen=True)
 class Scope:
@@ -314,12 +310,6 @@ def service_name(key: str) -> str:
     return key.rsplit("/", 1)[-1]
 
 
-def service_stack(key: str) -> str:
-    """The stack part of a service key (``immich`` from ``immich/postgres``; ``""`` when none)."""
-    stack, sep, _ = key.rpartition("/")
-    return stack if sep else ""
-
-
 #############################################################################
 
 
@@ -328,9 +318,11 @@ def service_stack(key: str) -> str:
 
 #############################################################################
 # A data key is a path relative to APPDATA_DIR ("plexms/config") or a named volume by its real
-# name ("volume:lab-node-a_pgdata"). The path helpers also work on absolute paths.
+# name ("volume:lab-node-a_pgdata"). In another managed dir it is "VAR:rel"; in one the lab config
+# no longer manages, "//its/path:rel". The path helpers also work on absolute paths.
 
 _VOLUME_PREFIX = "volume:"
+_FORMER = "//"
 
 
 def is_volume(key: str) -> bool:
@@ -354,30 +346,34 @@ def split_data_key(key: str) -> tuple[str, str]:
     """``(root_var, rel_path)`` for a non-volume data key (``""`` for the primary root)."""
     if not is_volume(key) and ":" in key:
         prefix, rel = key.split(":", 1)
-        if prefix and "/" not in prefix:
+        if prefix and ("/" not in prefix or prefix.startswith(_FORMER)):
             return prefix, rel
     return "", key
 
 
-def key_root_and_rel(root_or_dirs: str | Dirs, key: str) -> tuple[str, str]:
+def is_former(key: str) -> bool:
+    """Data in a directory that is no longer managed: read when it moves, else left where it is."""
+    return key.startswith(_FORMER)
+
+
+def key_root_and_rel(dirs: Dirs, key: str) -> tuple[str, str]:
     """``(outermost_root_path, rel_path)`` for a non-volume data key."""
-    if isinstance(root_or_dirs, str):
-        _, rel = split_data_key(key)
-        return root_or_dirs, rel
     var, rel = split_data_key(key)
     if not var:
-        return root_or_dirs.primary_root, rel
-    for rvar, rpath in root_or_dirs.roots:
+        return dirs.primary_root, rel
+    if is_former(var):
+        return var[1:], rel
+    for rvar, rpath in dirs.roots:
         if rvar == var:
             return rpath, rel
-    for mvar, mpath in root_or_dirs.managed:
+    for mvar, mpath in dirs.managed:
         if mvar == var:
             mp = PurePosixPath(mpath)
-            for _, rpath in root_or_dirs.roots:
+            for _, rpath in dirs.roots:
                 if mp == PurePosixPath(rpath) or mp.is_relative_to(rpath):
                     extra = mp.relative_to(rpath).as_posix()
                     return rpath, rel if extra == "." else f"{extra}/{rel}"
-    return root_or_dirs.primary_root, rel
+    return dirs.primary_root, rel
 
 
 def under(path: str, parent: str) -> bool:
@@ -399,21 +395,25 @@ def overlaps(a: str, b: str) -> bool:
 
 
 def key_label(key: str) -> str:
-    """A data key as shown in plans: ``plex/``, ``DB_DIR:pg/``, or ``volume lab_pgdata``."""
+    """A data key as shown in plans: ``plex/``, ``DB_DIR:pg/``, ``/former/dir/pg/``, or
+    ``volume lab_pgdata``."""
+    if is_former(key):
+        root, rel = split_data_key(key)
+        return f"{root[1:]}/{rel}/"
     return f"volume {volume_name(key)}" if is_volume(key) else f"{key}/"
 
 
-def data_spec(root: str | Dirs, key: str) -> str:
+def data_spec(dirs: Dirs, key: str) -> str:
     """What a probe takes for a data key: the absolute path under its root, or the volume key."""
     if is_volume(key):
         return key
-    base, rel = key_root_and_rel(root, key)
+    base, rel = key_root_and_rel(dirs, key)
     return str(PurePosixPath(base) / rel)
 
 
-def mount_spec(root: str | Dirs, key: str) -> str:
+def mount_spec(dirs: Dirs, key: str) -> str:
     """A data key as docker -v takes it: the directory under its root, or the volume's name."""
     if is_volume(key):
         return volume_name(key)
-    base, rel = key_root_and_rel(root, key)
+    base, rel = key_root_and_rel(dirs, key)
     return f"{base}/{rel}"

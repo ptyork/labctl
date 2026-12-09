@@ -244,7 +244,6 @@ def test_rotated_secrets_stay_masked_in_diffs_and_prompts_hide_secrets(
     shown: Console, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from labctl.changes import HIDDEN, definition_changes
-    from labctl.cli import menu, prompts
     from labctl.compose import canonical
 
     env = CompiledEnv(values={"DB_PASS": "new-secret"}, secret_keys=("DB_PASS",))
@@ -261,16 +260,6 @@ def test_rotated_secrets_stay_masked_in_diffs_and_prompts_hide_secrets(
     assert lines == [
         f"environment: DATABASE_URL postgres://u:{HIDDEN}@db/app → postgres://u:{HIDDEN}@db/app"
     ]
-
-    monkeypatch.setattr(prompts, "console", shown)
-    monkeypatch.setattr(menu, "edit_text", lambda *args, **kwargs: "super-secret")
-    assert prompts.prompt_value("cirdan", "DB_PASS", True, "") == "super-secret"
-    secret_out = shown.export_text()
-    assert "super-secret" not in secret_out
-    assert "cirdan: DB_PASS saved to secrets.toml" in secret_out
-
-    assert prompts.prompt_value("cirdan", "TZ", False, "UTC") == "super-secret"
-    assert "cirdan: TZ = super-secret, saved to nodes/cirdan/node.env" in shown.export_text()
 
 
 def test_prompt_missing_vars_uses_single_dialog_and_masks_secrets(
@@ -293,7 +282,7 @@ def test_prompt_missing_vars_uses_single_dialog_and_masks_secrets(
         "cirdan",
         [
             MissingVar("API_KEY", secret=True),
-            MissingVar("DATA_DIR", suggestion="/srv/data"),
+            MissingVar("DATA_DIR"),
             MissingVar("SKIP_ME"),
         ],
     )

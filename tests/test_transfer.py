@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 from conftest import needs_docker
-from test_apply import HEIMDALL, FakeNode, Nodes, work
+from test_apply import APPDATA, HEIMDALL, FakeNode, Nodes, work
 
 from labctl import docker, transfer
 from labctl.apply import Executor
@@ -22,28 +22,12 @@ from labctl.progress import BAR_WIDTH, Progress, ProgressBar, format_elapsed, re
 from labctl.remote import Remote, RemoteError
 
 
-def test_format_progress_known_and_unknown_totals() -> None:
-    known = transfer.format_progress(500 * 1024**2, 1000 * 1024**2, 10.0, "direct")
-    assert "500.0 MB / 1000.0 MB (50%)" in known
-    assert "50.0 MB/s" in known
-    assert "~10s left" in known
-    assert "(direct)" in known
-
-    unknown = transfer.format_progress(2 * 1024**3, None, 20.0, "relay")
-    assert "2.0 GB" in unknown and "/" not in unknown.split("·")[0]
-    assert "(relay)" in unknown
-
-
 def test_progress_and_hash_parsers() -> None:
     assert (
         transfer._parse_dd_bytes("1258291200 bytes (1.3 GB, 1.2 GiB) copied, 8 s, 157 MB/s")
         == 1258291200
     )
     assert transfer._parse_dd_bytes("10+0 records in") is None
-
-    assert transfer._parse_rsync_bytes("  1,234,567  42%   12.34MB/s    0:00:15") == 1234567
-    assert transfer._parse_rsync_bytes("         51,200B 100%   18.4MB/s    0:00:00") == 51200
-    assert transfer._parse_rsync_bytes("sending incremental file list") is None
 
     digest = "a" * 64
     text = f"noise\n{docker.SRC_SHA256_MARK} {digest}\nmore\n"
@@ -254,7 +238,7 @@ def test_large_running_migrate_uses_two_pass_online_precopy(
         messages.append,
         wait=5,
         when=datetime(2026, 10, 31, 9, 0),
-        sizes={("cirdan", "heimdall"): transfer.PRECOPY_THRESHOLD},
+        sizes={("cirdan", f"{APPDATA}/heimdall"): transfer.PRECOPY_THRESHOLD},
     )
     executor.run(nodes, [target_work, source_work], Plan(operations=(HEIMDALL,)))  # type: ignore[arg-type]
 
@@ -310,7 +294,7 @@ def test_archive_reuse_clones_on_cow_and_skips_non_cow(
         messages.append,
         wait=5,
         when=datetime(2026, 10, 31, 9, 0),
-        sizes={("cirdan", "heimdall"): transfer.PRECOPY_THRESHOLD},
+        sizes={("cirdan", f"{APPDATA}/heimdall"): transfer.PRECOPY_THRESHOLD},
     )
     executor.run(nodes, [target_work, source_work], Plan(operations=(HEIMDALL,)))  # type: ignore[arg-type]
 

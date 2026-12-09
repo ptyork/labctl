@@ -44,7 +44,7 @@ from labctl.planning import Planned, gone
 from labctl.ports import PortMove
 from labctl.rollout import Applied
 from labctl.runtime import DEFER, Conflict, Port, Runtime, TakeDown
-from labctl.state import NodeState, Scope, Service, is_volume, key_label, service_name
+from labctl.state import NodeState, Scope, Service, data_spec, is_former, key_label, service_name
 from labctl.text import human_size, plural
 from labctl.validate import Checked, fix_hint
 
@@ -640,12 +640,13 @@ def _describe_move(
 ) -> str:
     if move.kind == DATA:
         return (
-            f"- rename: {escape(move.old)}/ → {escape(move.new)}/ on {move.node} "
-            f"({', '.join(move.services)})"
+            f"- rename: {escape(key_label(move.old))} → {escape(key_label(move.new))} "
+            f"on {move.node} ({', '.join(move.services)})"
         )
     if move.kind == VOLUME:
         size = probes.get(move.node, {}).get(source or move.old)
-        details = [", ".join(move.services), "copied; the old one archived"]
+        after = "stays" if is_former(move.old) else "archived"
+        details = [", ".join(move.services), f"copied; the old one {after}"]
         if size and size.size is not None:
             details.insert(1, human_size(size.size))
         return (
@@ -718,12 +719,17 @@ def _secrets(collected: Collected) -> frozenset[str]:
 def _remove_note(op: Remove, collected: Collected) -> str:
     state = collected.recorded.get(op.node)
     service = state.services.get(op.service) if state else None
+    stays = [key_label(key) for key in (service.data_keys if service else ()) if is_former(key)]
+    former = f"; {escape(', '.join(stays))} stays: no longer in a managed dir" if stays else ""
     if op.archive:
-        root = collected.desired[op.node].dirs.appdata_dir  # archiving runs after any moves
+        dirs = collected.desired[op.node].dirs  # archiving runs after any moves
         where = ", ".join(
-            archive_path(root, key).removeprefix(root + "/") + "-<timestamp>" for key in op.archive
+            archive_path(dirs, key).removeprefix(dirs.primary_root + "/") + "-<timestamp>"
+            for key in op.archive
         )
-        return f" (data archived to {where}){_remote_note(service, 'its data stays there')}"
+        return f" (data archived to {where}{former}){_remote_note(service, 'its data stays there')}"
+    if former:
+        return f" ({former.removeprefix('; ')})"
     if service and service.stateful:
         return " (its data stays: still used by other services)"
     return _remote_note(service, "its data stays there")
@@ -743,11 +749,9 @@ def _migrate_size(
     probes: Mapping[str, dict[str, PathInfo]],
     moves: tuple[Move, ...],
 ) -> str:
-    root = collected.desired[op.source].dirs.appdata_dir
+    dirs = collected.desired[op.source].dirs
     on_source = [move for move in moves if move.node == op.source]
-    paths = [
-        key if is_volume(key) else where_now(f"{root}/{key}", on_source) for key in op.source_data
-    ]
+    paths = [where_now(data_spec(dirs, key), on_source) for key in op.source_data]
     sizes = [probes.get(op.source, {}).get(path) for path in paths]
     known = [size.size for size in sizes if size and size.size is not None]
     return human_size(sum(known)) if known else ""

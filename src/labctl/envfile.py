@@ -6,12 +6,10 @@ into the bundle is plain literal values that compose does not need to interpolat
 
 from __future__ import annotations
 
-import inspect
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypeGuard, cast
 
 from labctl.settings import Secrets
 
@@ -33,21 +31,10 @@ class MissingVar:
 
     name: str
     secret: bool = False
-    suggestion: str = ""
 
 
-# (node, variable, is_secret, suggested value or "") -> value, or None to leave a placeholder.
-Prompt = Callable[[str, str, bool, str], str | None]
 # (node, missing vars) -> {name: value} for those answered; omitted/blank names stay placeholders.
-BatchPrompt = Callable[[str, Sequence[MissingVar]], Mapping[str, str]]
-EnvPrompt = Prompt | BatchPrompt
-
-
-def _is_batch_prompt(prompt: EnvPrompt) -> TypeGuard[BatchPrompt]:
-    try:
-        return len(inspect.signature(prompt).parameters) == 2
-    except (TypeError, ValueError):
-        return False
+EnvPrompt = Callable[[str, Sequence[MissingVar]], Mapping[str, str]]
 
 
 class EnvError(Exception):
@@ -95,7 +82,6 @@ def compile_env(
     secrets: Secrets,
     referenced: Iterable[str],
     prompt: EnvPrompt | None = None,
-    suggestions: Mapping[str, str] | None = None,
     host_ip: Callable[[], str] | None = None,
     all_referenced: Iterable[str] | None = None,
 ) -> CompiledEnv:
@@ -114,12 +100,8 @@ def compile_env(
         referenced (Iterable[str]):
             Every variable the node's compose files need (without a default).
         prompt (EnvPrompt | None):
-            Asks for missing values (single-variable ``Prompt`` or multi-field ``BatchPrompt``);
-            with none, or no answer, a variable gets a placeholder and is listed in
-            ``placeholders`` (default: None).
-        suggestions (Mapping[str, str] | None):
-            A variable -> another whose value is offered as the prompt's default (e.g. DEPLOY_DIR
-            -> APPDATA_DIR) (default: None).
+            Asks for the missing values; with none, or no answer, a variable gets a placeholder
+            and is listed in ``placeholders`` (default: None).
         host_ip (Callable[[], str] | None):
             The node's address for `_HOST_IP_` values; only called when one is used
             (default: None).
@@ -146,15 +128,6 @@ def compile_env(
     placeholders: list[str] = []
     new_node_vars: dict[str, str] = {}
     new_secrets: dict[str, tuple[str, bool]] = {}
-
-    def suggest(name: str) -> str:
-        source = (suggestions or {}).get(name)
-        if source is None or source not in merged or merged[source].startswith(PLACEHOLDER_PREFIX):
-            return ""
-        try:
-            return _expand(source, merged)
-        except EnvError:
-            return ""
 
     def record_answer(name: str, secret: bool, answer: str | None) -> str:
         if answer is None or answer == "":
@@ -190,34 +163,22 @@ def compile_env(
         wanted.update(match.group(1) or match.group(2) for match in _REF.finditer(value))
     missing_vars = sorted(wanted - merged.keys())
 
-    if prompt is not None and _is_batch_prompt(prompt):
-        batch = [
-            *(MissingVar(key, secret=True) for key in missing_secrets),
-            *(MissingVar(name, secret=False, suggestion=suggest(name)) for name in missing_vars),
-        ]
-        while batch:
-            answers = prompt(node, batch)
-            added_values: list[str] = []
-            for item in batch:
-                val = answers.get(item.name)
-                merged[item.name] = record_answer(item.name, item.secret, val)
-                if val and not item.secret:
-                    added_values.append(val)
-            extra: set[str] = set()
-            for val in added_values:
-                extra.update(match.group(1) or match.group(2) for match in _REF.finditer(val))
-            batch = [
-                MissingVar(name, secret=False, suggestion=suggest(name))
-                for name in sorted(extra - merged.keys())
-            ]
-    else:
-        single = None if prompt is None else cast(Prompt, prompt)
-        for key in missing_secrets:
-            ans = single(node, key, True, "") if single else None
-            merged[key] = record_answer(key, True, ans)
-        for name in missing_vars:
-            ans = single(node, name, False, suggest(name)) if single else None
-            merged[name] = record_answer(name, False, ans)
+    batch = [
+        *(MissingVar(key, secret=True) for key in missing_secrets),
+        *(MissingVar(name) for name in missing_vars),
+    ]
+    while batch:
+        answers = prompt(node, batch) if prompt else {}
+        for item in batch:
+            merged[item.name] = record_answer(item.name, item.secret, answers.get(item.name))
+        # An answer may refer to variables nothing sets yet: asked next.
+        refs = {
+            match.group(1) or match.group(2)
+            for item in batch
+            if not item.secret
+            for match in _REF.finditer(merged[item.name])
+        }
+        batch = [MissingVar(name) for name in sorted(refs - merged.keys())]
 
     unused_vars: tuple[str, ...] = ()
     if all_referenced is not None:
@@ -272,8 +233,7 @@ def append_node_vars(path: Path, new_vars: Mapping[str, str]) -> None:
         lines.append("")
     lines.append("# Added by labctl (referenced by compose files but missing)")
     for key, value in sorted(new_vars.items()):
-        needs_quotes = any(c in value for c in " \t#$\"'\\")
-        lines.append(f'{key}="{value}"' if needs_quotes else f"{key}={value}")
+        lines.append(_format_env_line(key, value))
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

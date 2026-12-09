@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 from labctl.envfile import (
     PLACEHOLDER_PREFIX,
     EnvError,
+    MissingVar,
     Secrets,
     append_node_vars,
     compile_env,
@@ -53,37 +55,15 @@ def test_prompted_values_are_returned_for_saving() -> None:
     answers = {"DATA_DIR": "/mnt/data", "OPENAI_API_KEY": "sk-new"}
     asked: list[tuple[str, bool]] = []
 
-    def prompt(node: str, name: str, secret: bool, suggestion: str) -> str | None:
-        asked.append((name, secret))
-        return answers.get(name)
+    def prompt(node: str, missing: Sequence[MissingVar]) -> dict[str, str]:
+        asked.extend((item.name, item.secret) for item in missing)
+        return answers
 
     env = compile_env("node-a", [SHARED], NODE_A, Secrets(), ["DATA_DIR", "TEMP_DIR"], prompt)
     assert asked == [("OPENAI_API_KEY", True), ("DATA_DIR", False), ("TEMP_DIR", False)]
     assert env.new_node_vars == {"DATA_DIR": "/mnt/data"}
     assert env.new_secrets == {"OPENAI_API_KEY": ("sk-new", True)}  # came from _shared: global
     assert env.placeholders == ("TEMP_DIR",)
-
-
-def test_prompt_is_offered_a_suggestion_from_another_variable() -> None:
-    offered: dict[str, str] = {}
-
-    def prompt(node: str, name: str, secret: bool, suggestion: str) -> str | None:
-        offered[name] = suggestion
-        return suggestion or None
-
-    node_b = {"APPDATA_DIR": "$SRV_ROOT/docker", "SRV_ROOT": "/srv"}
-    env = compile_env(
-        "node-b",
-        [],
-        node_b,
-        Secrets(),
-        ["DEPLOY_DIR", "DATA_DIR"],
-        prompt,
-        {"DEPLOY_DIR": "APPDATA_DIR", "DATA_DIR": "NOT_SET"},
-    )
-    assert offered == {"DATA_DIR": "", "DEPLOY_DIR": "/srv/docker"}
-    assert env.new_node_vars == {"DEPLOY_DIR": "/srv/docker"}
-    assert env.placeholders == ("DATA_DIR",)
 
 
 def test_variable_referenced_only_by_another_variable_is_missing() -> None:
@@ -129,8 +109,6 @@ def test_secrets_round_trip(tmp_path: Path) -> None:
 
 
 def test_batch_prompt_asks_all_missing_at_once_and_follows_new_refs() -> None:
-    from labctl.envfile import MissingVar
-
     batches: list[list[MissingVar]] = []
 
     def batch_prompt(node: str, missing: list[MissingVar]) -> dict[str, str]:

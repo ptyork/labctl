@@ -13,8 +13,6 @@ The last two are in the ssh user's home: they do not move with DEPLOY_DIR.
 
 from __future__ import annotations
 
-from pathlib import PurePosixPath
-
 from labctl.state import Dirs, is_volume, key_root_and_rel, split_data_key, volume_name
 
 # Reserved for labctl at the top of DEPLOY_DIR and of APPDATA_DIR.
@@ -35,14 +33,13 @@ LOCK = ".labctl-lock"
 HOME_POINTER = ".labctl-home"
 
 
-def archive_path(root: str | Dirs, key: str) -> str:
-    """Where data is archived: <rel> in <root>'s archive, a volume as volume-<name> in primary_root
-    (the executor appends -<timestamp>)."""
+def archive_path(dirs: Dirs, key: str) -> str:
+    """Where data is archived: <rel> in its root's archive, a volume as volume-<name> in the
+    primary root's (the executor appends -<timestamp>)."""
     if is_volume(key):
-        base = root.primary_root if isinstance(root, Dirs) else root
-        return str(PurePosixPath(base) / ARCHIVE_DIR / archive_name(key))
-    base, rel = key_root_and_rel(root, key)
-    return str(PurePosixPath(base) / ARCHIVE_DIR / rel)
+        return f"{dirs.primary_root}/{ARCHIVE_DIR}/{archive_name(key)}"
+    root, rel = key_root_and_rel(dirs, key)
+    return f"{root}/{ARCHIVE_DIR}/{rel}"
 
 
 def archive_name(key: str) -> str:

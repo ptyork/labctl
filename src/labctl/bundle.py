@@ -56,9 +56,6 @@ from labctl.state import Dirs, NodeState, Stack
 # Variables labctl itself needs, whether or not a compose file references them.
 REQUIRED_VARS = ("DEPLOY_DIR", "APPDATA_DIR")
 
-# Prompt defaults for missing variables: offer another variable's value (not used silently).
-SUGGESTIONS: dict[str, str] = {}
-
 # Why a top-level yml that resolves is not a stack.
 NO_SERVICES = "defines no services"
 
@@ -219,7 +216,7 @@ def resolve_desired(
             The values for ``_SECRET_`` variables.
         workdir (Path):
             Where the bundle is built.
-        prompt (Prompt | None):
+        prompt (EnvPrompt | None):
             Asks for missing values (None: placeholders).
         source (Path | None):
             The copy of the lab config: the working tree's, or a commit's (default: the lab config
@@ -284,7 +281,6 @@ def resolve_desired(
         secrets,
         [*sorted(referenced), *required_vars],
         None if baseline else prompt,
-        SUGGESTIONS,
         host_ip=(lambda: address or PLACEHOLDER_PREFIX + HOST_IP)
         if baseline or offline
         else lambda: host_ip(node_remote(node)),
@@ -525,15 +521,7 @@ def referenced_paths(text: str) -> list[str]:
     for service in (services if isinstance(services, dict) else {}).values():
         if not isinstance(service, dict):
             continue
-        env_file = service.get("env_file")
-        if isinstance(env_file, str):
-            paths.append(env_file)
-        elif isinstance(env_file, list):
-            for item in env_file:
-                if isinstance(item, str):
-                    paths.append(item)
-                elif isinstance(item, dict) and isinstance(item.get("path"), str):
-                    paths.append(item["path"])
+        paths += _env_files(service)
         extends = service.get("extends")
         if isinstance(extends, dict) and isinstance(extends.get("file"), str):
             paths.append(extends["file"])
@@ -578,9 +566,12 @@ def compose_variable_sets(location: Location, *files: str) -> tuple[list[str], l
     return required, sorted(data)
 
 
-def compose_variables(location: Location, *files: str) -> list[str]:
-    """Variables compose file(s) need a value for."""
-    return compose_variable_sets(location, *files)[0]
+def _env_files(service: Mapping[str, Any]) -> list[str]:
+    """A service's ``env_file`` paths: a string, or a list of strings and ``path:`` entries."""
+    value = service.get("env_file")
+    items = value if isinstance(value, list) else [value]
+    paths = [item.get("path") if isinstance(item, dict) else item for item in items]
+    return [path for path in paths if isinstance(path, str)]
 
 
 def _bare_names(section: Any) -> set[str]:
@@ -635,17 +626,8 @@ def _vars_by_name(bundle: Path, files: Iterable[str]) -> set[str] | None:
             extends = service.get("extends")
             if isinstance(extends, dict) and isinstance(extends.get("file"), str):
                 pending.append(posixpath.normpath(posixpath.join(parent, extends["file"])))
-            env_file = service.get("env_file")
-            entries: list[str] = []
-            if isinstance(env_file, str):
-                entries.append(env_file)
-            elif isinstance(env_file, list):
-                for item in env_file:
-                    if isinstance(item, str):
-                        entries.append(item)
-                    elif isinstance(item, dict) and isinstance(item.get("path"), str):
-                        entries.append(item["path"])
-            if any(posixpath.normpath(posixpath.join(parent, e)) == ".env" for e in entries):
+            env_files = _env_files(service)
+            if any(posixpath.normpath(posixpath.join(parent, e)) == ".env" for e in env_files):
                 return None
     return names
 

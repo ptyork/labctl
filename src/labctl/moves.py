@@ -27,7 +27,18 @@ from dataclasses import dataclass, field, replace
 from itertools import permutations
 from pathlib import PurePosixPath
 
-from labctl.state import Dirs, NodeState, Service, data_spec, is_volume, overlaps, under
+from labctl.state import (
+    Dirs,
+    NodeState,
+    Service,
+    data_spec,
+    is_former,
+    is_volume,
+    key_label,
+    overlaps,
+    split_data_key,
+    under,
+)
 
 HOME, APPDATA, DATA, VOLUME = "DEPLOY_DIR", "APPDATA_DIR", "data", "volume"
 
@@ -152,6 +163,7 @@ def plan_moves(
             roots, conflict = root_moves(node, recorded_dirs[node], new_dirs)
             moves += roots
             conflicts += [conflict] if conflict else []
+            conflicts += _former_inside(node, recorded_dirs[node], roots)
         renames, node_conflicts, node_notices = _renames(node, desired[node], have)
         conflicts += node_conflicts
         notices += node_notices
@@ -220,6 +232,18 @@ def root_moves(node: str, old: Dirs, new: Dirs) -> tuple[list[Move], MoveConflic
     )
 
 
+def _former_inside(node: str, old: Dirs, moves: Sequence[Move]) -> list[MoveConflict]:
+    """Directories no longer managed that a move would carry along: their keys name their path."""
+    return [
+        MoveConflict(
+            node, f"{path} is no longer managed but moves with {move.source}; do one per apply"
+        )
+        for var, path in old.roots
+        for move in moves
+        if is_former(var) and not move.carried and rebase(path, move.source, move.target) != path
+    ]
+
+
 def _simulate(node: str, order: list[tuple[str, str, str]]) -> list[Move] | None:
     done: list[tuple[str, str]] = []  # (source, target) of moves made so far
     placed: list[str] = []  # directories already where they belong
@@ -273,6 +297,10 @@ def same_node_pairs(want: NodeState, have: NodeState) -> list[tuple[str, str]]:
     return pairs
 
 
+def _arrow(old: str, new: str) -> str:
+    return f"{key_label(old)} → {key_label(new)}"
+
+
 def _renames(
     node: str, want: NodeState, have: NodeState
 ) -> tuple[list[tuple[str, str, tuple[str, ...]]], list[MoveConflict], list[NotRenamed]]:
@@ -296,7 +324,7 @@ def _renames(
             conflicts.append(
                 MoveConflict(
                     node,
-                    f"{old}/ would be renamed to more than one directory: "
+                    f"{key_label(old)} would be renamed to more than one directory: "
                     + ", ".join(
                         f"{n}/ ({', '.join(sorted(s))})" for n, s in sorted(choices.items())
                     ),
@@ -320,8 +348,8 @@ def _renames(
             conflicts.append(
                 MoveConflict(
                     node,
-                    f"{old}/ → {new}/ contradicts {parent}/ → {pairs[parent][0]}/ "
-                    f"(rename {parent}/ alone, or keep the layout inside it)",
+                    f"{_arrow(old, new)} contradicts {_arrow(parent, pairs[parent][0])} "
+                    f"(rename {key_label(parent)} alone, or keep the layout inside it)",
                 )
             )
         else:
@@ -339,7 +367,10 @@ def _renames(
     for old, new, services in renames:
         if under(new, old) or under(old, new):
             conflicts.append(
-                MoveConflict(node, f"{old}/ → {new}/: a directory cannot move into itself")
+                MoveConflict(
+                    node,
+                    f"{_arrow(old, new)}: a directory cannot move into itself",
+                )
             )
             continue
         if any(overlaps(new, o) for o in olds if o != old) or any(
@@ -348,7 +379,7 @@ def _renames(
             conflicts.append(
                 MoveConflict(
                     node,
-                    f"{old}/ → {new}/ chains or swaps with another rename; do one per apply",
+                    f"{_arrow(old, new)} chains or swaps with another rename; do one per apply",
                 )
             )
             continue
@@ -374,7 +405,10 @@ def _renames(
         )
         if users:
             conflicts.append(
-                MoveConflict(node, f"{old}/ → {new}/: {new}/ is already used by {', '.join(users)}")
+                MoveConflict(
+                    node,
+                    f"{_arrow(old, new)}: {key_label(new)} is already used by {', '.join(users)}",
+                )
             )
             continue
         kept_renames.append((old, new, services))
@@ -503,8 +537,8 @@ def _cross_node(
                     conflicts.append(
                         MoveConflict(
                             source,
-                            f"{old_key}: {old}/ on {source} would go to both {mapping[old]}/ and "
-                            f"{new}/ on {target}",
+                            f"{old_key}: {key_label(old)} on {source} would go to both "
+                            f"{key_label(mapping[old])} and {key_label(new)} on {target}",
                         )
                     )
             users = sorted(
@@ -551,7 +585,10 @@ def uneven_renames(node: str, name: str, before: Service, after: Service) -> lis
 
 
 def _top(key: str) -> str:
-    return PurePosixPath(key).parts[0]
+    """The key cut off after its first folder."""
+    root, rel = split_data_key(key)
+    top = PurePosixPath(rel).parts[0]
+    return f"{root}:{top}" if root else top
 
 
 def _rewrite(state: NodeState, renames: Mapping[str, str]) -> NodeState:

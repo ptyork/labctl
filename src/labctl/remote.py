@@ -257,30 +257,6 @@ class Remote:
             )
 
 
-def relay(source: Remote, read: Sequence[str], target: Remote, write: Sequence[str]) -> None:
-    """Stream one node's command output into another node's command, through this machine."""
-    logger.debug("%s: %s | %s: %s", source.host, shlex.join(read), target.host, shlex.join(write))
-    first = subprocess.Popen(
-        source.argv(shlex.join(read)), stdout=subprocess.PIPE, stderr=subprocess.PIPE
-    )
-    first_err: list[bytes] = []
-
-    def _drain() -> None:
-        if first.stderr is not None:
-            first_err.append(first.stderr.read())
-
-    drainer = threading.Thread(target=_drain, daemon=True)
-    drainer.start()
-    second = subprocess.run(target.argv(shlex.join(write)), stdin=first.stdout, capture_output=True)
-    if first.stdout:
-        first.stdout.close()
-    drainer.join()
-    read_errors = b"".join(first_err)
-    if first.wait() or second.returncode:
-        errors = (read_errors + second.stderr).decode(errors="replace").strip()
-        raise RemoteError(f"copy {source.host} → {target.host} failed: {errors}")
-
-
 def _log_failure(where: str, code: int, stderr: str) -> None:
     if code:
         logger.debug("%s: exit %d: %s", where, code, stderr.strip())

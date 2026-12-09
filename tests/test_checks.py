@@ -30,7 +30,7 @@ from labctl.layout import archive_path
 from labctl.moves import APPDATA, DATA, HOME, Move
 from labctl.planner import Add, Migrate, Restore, Update
 from labctl.remote import Remote
-from labctl.state import NodeState, Service, key_label
+from labctl.state import Dirs, NodeState, Service, key_label
 from labctl.text import human_size
 
 ROOT_A = "/home/paul/docker/app_data"
@@ -47,7 +47,9 @@ def desired(node: str, root: str) -> Desired:
     volumes = [{**m, "source": m["source"].format(root=root)} for m in MOUNTS]
     config = {"services": {"plex": {"volumes": volumes}}}
     env = CompiledEnv(values={"DEPLOY_DIR": "/x", "APPDATA_DIR": root})
-    return Desired(node, Path("/unused"), env, {"": config}, reduce_config(node, config, root), {})
+    return Desired(
+        node, Path("/unused"), env, {"": config}, reduce_config(node, config, Dirs("/x", root)), {}
+    )
 
 
 DESIRED = {"frodo": desired("frodo", ROOT_A), "cirdan": desired("cirdan", ROOT_B)}
@@ -256,7 +258,12 @@ def test_renamed_migrate_probes_the_source_under_its_own_name(fake_probe: FakePr
     }
     env = CompiledEnv(values={"DEPLOY_DIR": "/x", "APPDATA_DIR": ROOT_B})
     renamed_desired["cirdan"] = Desired(
-        "cirdan", Path("/unused"), env, {"": config}, reduce_config("cirdan", config, ROOT_B), {}
+        "cirdan",
+        Path("/unused"),
+        env,
+        {"": config},
+        reduce_config("cirdan", config, Dirs("/x", ROOT_B)),
+        {},
     )
     recorded = {
         "frodo": NodeState.of("frodo", Service("plex", data_paths=("plex",))),
@@ -296,9 +303,9 @@ def test_docker_sizes(text: str, size: int | None) -> None:
 
 
 def test_archive_names_and_labels() -> None:
-    assert archive_path("/srv/a", "plex") == "/srv/a/.labctl/archive/plex"
+    assert archive_path(Dirs("/x", "/srv/a"), "plex") == "/srv/a/.labctl/archive/plex"
     assert (
-        archive_path("/srv/a", "volume:homelab-frodo_db")
+        archive_path(Dirs("/x", "/srv/a"), "volume:homelab-frodo_db")
         == "/srv/a/.labctl/archive/volume-homelab-frodo_db"
     )
     assert key_label("plex") == "plex/"
@@ -634,7 +641,7 @@ def test_symlinked_parent_dir_blocks_migrate_and_relative_symlink_blocks_rename(
             Path("/u"),
             CompiledEnv(values={"DEPLOY_DIR": "/x", "APPDATA_DIR": ROOT_A}),
             {"": cfg_a},
-            reduce_config("frodo", cfg_a, ROOT_A),
+            reduce_config("frodo", cfg_a, Dirs("/x", ROOT_A)),
             {},
         ),
         "cirdan": Desired(
@@ -642,7 +649,7 @@ def test_symlinked_parent_dir_blocks_migrate_and_relative_symlink_blocks_rename(
             Path("/u"),
             CompiledEnv(values={"DEPLOY_DIR": "/x", "APPDATA_DIR": ROOT_B}),
             {"": cfg_b},
-            reduce_config("cirdan", cfg_b, ROOT_B),
+            reduce_config("cirdan", cfg_b, Dirs("/x", ROOT_B)),
             {},
         ),
     }
@@ -691,7 +698,7 @@ def test_missing_file_mounts_inside_managed_root_block_on_add_and_update(
             Path("/u"),
             CompiledEnv(values={"DEPLOY_DIR": "/x", "APPDATA_DIR": ROOT_B}),
             {"": cfg},
-            reduce_config("cirdan", cfg, ROOT_B),
+            reduce_config("cirdan", cfg, Dirs("/x", ROOT_B)),
             {},
         )
     }
@@ -718,7 +725,9 @@ def binds(node: str, root: str, *sources: str) -> Desired:
     volumes = [{"type": "bind", "source": f"{root}/{s}", "target": f"/{s}"} for s in sources]
     config = {"services": {"app": {"volumes": volumes}}}
     env = CompiledEnv(values={"DEPLOY_DIR": "/x", "APPDATA_DIR": root})
-    return Desired(node, Path("/u"), env, {"": config}, reduce_config(node, config, root), {})
+    return Desired(
+        node, Path("/u"), env, {"": config}, reduce_config(node, config, Dirs("/x", root)), {}
+    )
 
 
 def check_app_move(have: Sequence[str], want: Sequence[str]) -> list[Finding]:

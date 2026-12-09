@@ -446,14 +446,6 @@ def suggest_deploy_dir(nodes_dir: Path, others: Sequence[str], host: Host | None
     return (offer_deploy_dir(host) if host else "") or _usual(nodes_dir, others, DEPLOY)
 
 
-def suggest_appdata_dir(
-    nodes_dir: Path, others: Sequence[str], host: Host | None, deploy_dir: str
-) -> str:
-    """The APPDATA_DIR to offer: where the node's containers keep their data, else what most
-    nodes use, else appdata in DEPLOY_DIR."""
-    return suggest_managed_dir(nodes_dir, others, host, deploy_dir, APPDATA, is_primary=True)
-
-
 def suggest_managed_dir(
     nodes_dir: Path,
     others: Sequence[str],

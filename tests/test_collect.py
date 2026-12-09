@@ -158,18 +158,18 @@ def test_a_service_in_two_stacks_belongs_to_the_one_that_runs() -> None:
         return Stack(name, (f"{name}.yml",)), {"services": {"dozzle": {"image": image}}}
 
     resolved = [config("homelab-cirdan"), config("stack1")]
-    state = reduce_stacks("cirdan", resolved, APPDATA, running={"stack1"})
+    state = reduce_stacks("cirdan", resolved, Dirs(HOME, APPDATA), running={"stack1"})
     assert list(state.services) == ["stack1/dozzle"]
     assert set(state.stacks) == {"homelab-cirdan", "stack1"}
-    state = reduce_stacks("cirdan", resolved, APPDATA, running={"homelab-cirdan"})
+    state = reduce_stacks("cirdan", resolved, Dirs(HOME, APPDATA), running={"homelab-cirdan"})
     assert list(state.services) == ["homelab-cirdan/dozzle"]
     # Two distinct stacks both running, both stopped, or desired (running=None) coexist.
     for running in (set(), {"homelab-cirdan", "stack1"}, None):
-        both = reduce_stacks("cirdan", resolved, APPDATA, running=running)
+        both = reduce_stacks("cirdan", resolved, Dirs(HOME, APPDATA), running=running)
         assert sorted(both.services) == ["homelab-cirdan/dozzle", "stack1/dozzle"]
     # Distinct services sharing a name (e.g. two postgres stacks) stay separate even if one is down.
     distinct = [config("immich", "postgres:16"), config("paperless", "postgres:15")]
-    kept = reduce_stacks("cirdan", distinct, APPDATA, running={"immich"})
+    kept = reduce_stacks("cirdan", distinct, Dirs(HOME, APPDATA), running={"immich"})
     assert sorted(kept.services) == ["immich/dozzle", "paperless/dozzle"]
 
 

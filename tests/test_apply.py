@@ -203,8 +203,7 @@ def work(
     return NodeWork(
         node=node,
         desired=desired,
-        old_home=HOME,
-        old_appdata=APPDATA,
+        old_dirs=Dirs(HOME, APPDATA),
         old_stacks=(OLD,),
         old_projects=frozenset({OLD.name}),
         old_stack_of={"heimdall": OLD.name, **{s.name: s.stack for s in old_services}},
@@ -323,8 +322,13 @@ def test_a_stack_that_kept_running_comes_back_as_it_was(tmp_path: Path) -> None:
         f"swap-in {HOME} apps docker-compose.yml",
         f"compose {HOME} homelab-cirdan up -d --remove-orphans",
         f"swap-out {HOME} docker-compose.yml",  # old files back, then the stack with them
-        f"compose {HOME} homelab-cirdan up -d",
+        f"compose {HOME} homelab-cirdan up -d --remove-orphans",  # not what apply added
     ]
+
+    node = FakeNode(fail="swap-in")  # before its up nothing was added: what else is there stays
+    with pytest.raises(ApplyError):
+        run(node, same)
+    assert node.calls[-1] == f"compose {HOME} homelab-cirdan up -d"
 
 
 # ── What runs after apply ─────────────────────────────────────────────────────
@@ -1138,10 +1142,11 @@ def test_wait_up_checks_all_replicas_and_skips_zero_replicas(tmp_path: Path) -> 
             "services": {
                 "worker": {"deploy": {"replicas": 2}},
                 "off": {"deploy": {"replicas": 0}},
+                "scaled": {"scale": 0},
             }
         }
     }
-    base = work(tmp_path, services=("worker", "off"))
+    base = work(tmp_path, services=("worker", "off", "scaled"))
     job = replace(base, desired=replace(base.desired, configs=configs))
 
     # One crashed replica + one running replica -> still fails (not hidden by dict overwrite).

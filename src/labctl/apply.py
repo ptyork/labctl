@@ -91,6 +91,7 @@ from labctl.state import (
     Service,
     Stack,
     data_spec,
+    is_former,
     is_volume,
     key_label,
     key_root_and_rel,
@@ -157,8 +158,7 @@ class NodeWork:
 
     node: str
     desired: Desired
-    old_home: str  # where the node's files are now
-    old_appdata: str  # where its data is now
+    old_dirs: Dirs  # where the node's files and data are now
     old_stacks: tuple[Stack, ...]  # the stacks in DEPLOY_DIR now
     old_projects: frozenset[str]  # those of them (by name) that have containers
     old_stack_of: Mapping[str, str]  # service -> its stack now
@@ -180,12 +180,55 @@ class NodeWork:
     old_external_volumes: frozenset[str] = frozenset()
     # Stacks on this node whose services, networks, volumes, and files are completely unchanged.
     unchanged_stacks: frozenset[str] = frozenset()
-    # Full old Dirs (when multiple managed roots exist; falls back to old_home / old_appdata).
-    old_dirs: Dirs | None = None
+
+
+@dataclass(frozen=True)
+class _Folder:
+    """A directory of a migrate: under its root on the source and on the target."""
+
+    src_rel: str
+    dst_rel: str
+    dst_key: str
+
+
+@dataclass(frozen=True)
+class _Staged:
+    """A copy on the target, still to be put in place: ``name`` in ``staging``, under ``root``."""
+
+    root: str
+    staging: str
+    name: str
+    folder: _Folder
+
+
+@dataclass
+class _MigrateJob:
+    """One migrate as it runs. What is copied leaves ``batches`` and ``streams`` for ``staged``."""
+
+    op: Migrate
+    source: Node
+    target: Node
+    src: NodeWork
+    dst: NodeWork
+    label: str
+    section: str
+    staging: str  # on the target, under each root used (a pre-copy has its own)
+    running: list[tuple[str, list[str]]]  # (stack, services) to stop on the source
+    batches: dict[tuple[str, str], list[_Folder]] = field(
+        default_factory=dict
+    )  # by (from, to) root
+    streams: list[tuple[str, str]] = field(default_factory=list)  # (source key, target key)
+    into_link: dict[str, str] = field(default_factory=dict)  # target key -> the folder it links to
+    staged: list[_Staged] = field(default_factory=list)
+    stagings: dict[tuple[str, str], None] = field(default_factory=dict)  # (root, folder) used
 
     @property
-    def source_dirs(self) -> Dirs:
-        return self.old_dirs or Dirs(self.old_home, self.old_appdata)
+    def src_dirs(self) -> Dirs:
+        return self.src.old_dirs
+
+    @property
+    def dst_dirs(self) -> Dirs:
+        return self.dst.desired.dirs
 
 
 def _migrate_and_move(node: str, migrates: list[Migrate], moves: tuple[Move, ...]) -> str:
@@ -261,6 +304,7 @@ def node_work(plan: Plan, collected: Collected, scope: Scope) -> list[NodeWork]:
             (move.old, "renamed")
             for move in moves
             if move.kind == VOLUME
+            and not is_former(move.old)
             and not (is_volume(move.old) and volume_name(move.old) in ext_volumes)
         ]
         unchanged_stacks = _unchanged_stacks(
@@ -277,8 +321,7 @@ def node_work(plan: Plan, collected: Collected, scope: Scope) -> list[NodeWork]:
             NodeWork(
                 node=node,
                 desired=desired,
-                old_home=old_dirs.deploy_dir,
-                old_appdata=old_dirs.appdata_dir,
+                old_dirs=old_dirs,
                 old_stacks=tuple(recorded.stacks.values()),
                 old_projects=frozenset(view.on_node.projects if view.on_node else ()),
                 old_stack_of={name: s.stack for name, s in recorded.services.items()},
@@ -292,7 +335,6 @@ def node_work(plan: Plan, collected: Collected, scope: Scope) -> list[NodeWork]:
                 trash=trash,
                 old_external_volumes=ext_volumes,
                 unchanged_stacks=unchanged_stacks,
-                old_dirs=old_dirs,
             )
         )
     return work
@@ -392,6 +434,8 @@ class Executor:
     # Runtime downtime tracking for migrated services (stop on source -> running on target).
     _migrated_down: list[tuple[Migrate, float]] = field(default_factory=list, init=False)
     _stack_up_at: dict[tuple[str, str], float] = field(default_factory=dict, init=False)
+    # (node, stack) apply began to bring up: from then on it may have containers apply added.
+    _brought_up: set[tuple[str, str]] = field(default_factory=set, init=False)
 
     @property
     def steps(self) -> Progress:
@@ -532,8 +576,14 @@ class Executor:
             return (f"{stack.name} back, stopped", partial(self._stopped, node, home, stack))
         services = work.runtime.partly_up.get(stack.name)
         if services is None:
-            return (f"up {stack.name}", partial(node.compose, home, stack, "up", "-d"))
+            return (f"up {stack.name}", partial(self._up_again, node, home, stack, work.node))
         return (f"up {stack.name}", partial(self._partly_up, node, home, stack, services))
+
+    def _up_again(self, node: Node, home: str, stack: Stack, name: str) -> None:
+        """Up with the old files, without the containers apply added (they may hold a volume that
+        is removed next)."""
+        added = ("--remove-orphans",) if (name, stack.name) in self._brought_up else ()
+        node.compose(home, stack, "up", "-d", *added)
 
     @staticmethod
     def _stopped(node: Node, home: str, stack: Stack) -> None:
@@ -613,13 +663,11 @@ class Executor:
 
     ##########################################################################
 
-    def _size_of(self, node: str, root: str | Dirs, key: str) -> int | None:
-        return self.sizes.get((node, data_spec(root, key)), self.sizes.get((node, key)))
+    def _size_of(self, node: str, spec: str) -> int | None:
+        return self.sizes.get((node, spec))
 
-    def _symlink_of(self, node: str, root: str | Dirs, key: str) -> str:
-        if is_volume(key):
-            return ""
-        return self.symlinks.get((node, data_spec(root, key)), "")
+    def _symlink_of(self, node: str, dirs: Dirs, key: str) -> str:
+        return "" if is_volume(key) else self.symlinks.get((node, data_spec(dirs, key)), "")
 
     @staticmethod
     def _short_services(services: Sequence[str]) -> str:
@@ -629,7 +677,7 @@ class Executor:
         return ", ".join(services)
 
     @staticmethod
-    def _sync_summary(res: SyncResult, *, delta: bool = False) -> str:
+    def _sync_summary(res: SyncResult) -> str:
         size = human_size(res.bytes_transferred)
         if res.files_transferred > 0:
             return f"{size} / {human_count(res.files_transferred)} files changed (direct)"
@@ -679,44 +727,253 @@ class Executor:
             raise ApplyError(f"{label}: the copy on {target_name} differs from the source")
         return len(sent.splitlines())
 
-    def _stop_migrating(
+    def _transfer(
         self,
-        source: Node,
-        src: NodeWork,
-        running_stacks: Sequence[tuple[str, list[str]]],
-        undo: Undo,
-        *,
-        section: str = "",
-        op: Migrate | None = None,
+        step: Step,
+        source: tuple[Node, str, Sequence[str]],
+        target: tuple[Node, str, str],
+        size: int | None,
+        verify: Callable[[], object],
     ) -> None:
-        if not running_stacks:
+        """Copy (node, spec, paths under it) to (node, spec, folder under it) as a tar stream."""
+        (src, src_spec, paths), (dst, dst_spec, folder) = source, target
+        result = transfer_data(
+            src.remote,
+            src_spec,
+            paths,
+            dst.remote,
+            dst_spec,
+            folder,
+            on_progress=self._bytes_progress(step, size, time.monotonic()),
+        )
+        if self.verify_files:
+            step.update("verifying files")
+            verify()
+        step.result = f"{human_size(result.bytes_transferred)} ({result.mode}, verified)"
+
+    def _linked_empty(self, node: Node, dirs: Dirs, key: str) -> str:
+        """The folder ``key`` is a symlink to, when that folder is there and empty: prepared for
+        the data (on another disk, say), so the data goes into it and the link stays."""
+        real = self._symlink_of(node.name, dirs, key)
+        return real if real and node.exists(real) and not node.has_data(real) else ""
+
+    def _migrate(
+        self,
+        nodes: Mapping[str, Node],
+        by_node: Mapping[str, NodeWork],
+        op: Migrate,
+        index: int,
+        undo: Undo,
+    ) -> None:
+        """Copy the data next to its place on the target, its services stopped, then put it in
+        place. Data a pre-copy can take goes first, while the services still run."""
+        job = self._route(nodes, by_node, op, index)
+        if not (self._precopy_folders(job, undo) or self._precopy_linked(job, undo)):
+            self._stop_migrating(job, undo)
+            job.target.log(f"copy {job.label}")
+        for root in dict.fromkeys(
+            [dst_root for _, dst_root in job.batches]
+            + [
+                key_root_and_rel(job.dst_dirs, new)[0]
+                for _, new in job.streams
+                if not is_volume(new) and new not in job.into_link
+            ]
+        ):
+            self._undo_staging(job, root, job.staging, undo)
+        for (src_root, dst_root), folders in job.batches.items():
+            self._copy_folders(job, src_root, dst_root, folders)
+        for key, new_key in job.streams:
+            self._copy_stream(job, key, new_key, undo)
+        self._into_place(job, undo)
+
+    def _route(
+        self,
+        nodes: Mapping[str, Node],
+        by_node: Mapping[str, NodeWork],
+        op: Migrate,
+        index: int,
+    ) -> _MigrateJob:
+        """How each piece of data goes. Directory to directory: batched per (source root, target
+        root). Streamed one by one: a volume on either side, a symlinked source mount (its real
+        directory is read, so the target gets a real folder), and a target that is a symlink to an
+        empty folder (filled in place)."""
+        target, src, dst = nodes[op.target], by_node[op.source], by_node[op.target]
+        src_dirs, dst_dirs = src.old_dirs, dst.desired.dirs
+        stacks: dict[str, list[str]] = {}
+        for service in op.removed:
+            stacks.setdefault(src.old_stack_of[service], []).append(service_name(service))
+        label = f"{self._short_services(op.added)} ({op.source} → {op.target})"
+        job = _MigrateJob(
+            op=op,
+            source=nodes[op.source],
+            target=target,
+            src=src,
+            dst=dst,
+            label=label,
+            section=f"migrate {label}",
+            staging=f".labctl/incoming/{op.source}-{self.stamp}-{index}",
+            running=[
+                (name, names) for name, names in stacks.items() if name in src.runtime.running
+            ],
+        )
+        to_target = {old: new for new, old in op.renamed}
+        for key in archived_keys(op.source_data):
+            new = to_target.get(key, key)
+            real = self._linked_empty(target, dst_dirs, new)
+            if real:
+                job.into_link[new] = real
+            if (
+                real
+                or is_volume(key)
+                or is_volume(new)
+                or self._symlink_of(op.source, src_dirs, key)
+            ):
+                job.streams.append((key, new))
+                continue
+            src_root, src_rel = key_root_and_rel(src_dirs, key)
+            dst_root, dst_rel = key_root_and_rel(dst_dirs, new)
+            job.batches.setdefault((src_root, dst_root), []).append(_Folder(src_rel, dst_rel, new))
+        return job
+
+    def _stop_migrating(self, job: _MigrateJob, undo: Undo) -> None:
+        if not job.running:
             return
         down_at = time.monotonic()
-        for name, services in running_stacks:
-            stack = next(old_stack for old_stack in src.old_stacks if old_stack.name == name)
+        source, node, home = job.source, job.op.source, job.src.old_dirs.deploy_dir
+        for name, services in job.running:
+            stack = next(old_stack for old_stack in job.src.old_stacks if old_stack.name == name)
             source.log(f"stop {' '.join(services)}")
-            with self.steps.step(section or src.node, f"stop {', '.join(services)} on {src.node}"):
-                source.compose(src.old_home, stack, "stop", *services)
+            with self.steps.step(job.section, f"stop {', '.join(services)} on {node}"):
+                source.compose(home, stack, "stop", *services)
             undo.append(
                 (
-                    f"start {' '.join(services)} on {src.node}",
-                    partial(source.compose, src.old_home, stack, "start", *services),
+                    f"start {' '.join(services)} on {node}",
+                    partial(source.compose, home, stack, "start", *services),
                 )
             )
-        if op is not None:
-            self._migrated_down.append((op, down_at))
+        self._migrated_down.append((job.op, down_at))
+
+    def _undo_staging(self, job: _MigrateJob, root: str, staging: str, undo: Undo) -> None:
+        """``staging`` (under ``root`` on the target) is used: emptied of folders at the end, and
+        on undo what is in it is archived."""
+        job.stagings[(root, staging)] = None
+        undo.append(
+            (
+                f"archive the partial copy on {job.target.name}",
+                partial(self._archive_if_there, job.target, root, staging, "incoming-failed"),
+            )
+        )
+
+    def _precopy_folders(self, job: _MigrateJob, undo: Undo) -> bool:
+        """Large folders between one pair of roots: direct rsync into a staging folder whose name
+        does not change (an interrupted copy is resumed). False when that is not possible; else
+        they are copied, taken off the job, and the services are stopped."""
+        if len(job.batches) != 1:
+            return False
+        ((src_root, dst_root), folders) = next(iter(job.batches.items()))
+        rels = [folder.src_rel for folder in folders]
+        size = self._folders_size(job, src_root, rels)
+        if size < PRECOPY_THRESHOLD:
+            return False
+        source, target = job.source, job.target
+        staging = _sync_staging(job.op.source, ",".join(sorted(rels)))
+        with open_direct_rsync(
+            source.remote, src_root, rels, target.remote, dst_root, staging
+        ) as channel:
+            if channel is None:
+                return False
+            restored, resumed = self._reuse_archive(job, dst_root, staging, folders)
+            self._rsync_passes(
+                job,
+                channel,
+                undo,
+                staging=(dst_root, staging),
+                bytes_total=None if restored or resumed else size,
+                restored=restored,
+                verify=lambda: self._verify_files_match(
+                    job.section,
+                    job.op.target,
+                    lambda: source.checksums(src_root, rels),
+                    lambda: target.checksums(f"{dst_root}/{staging}", rels),
+                ),
+            )
+        job.staged += [_Staged(dst_root, staging, folder.src_rel, folder) for folder in folders]
+        job.batches.clear()
+        return True
+
+    def _reuse_archive(
+        self, job: _MigrateJob, dst_root: str, staging: str, folders: Sequence[_Folder]
+    ) -> tuple[bool, bool]:
+        """Seed ``staging`` from what the target archived when this data left it: (seeded,
+        resumed). Only by reflink (ZFS, btrfs, XFS), which leaves the archive as it is; elsewhere
+        (ext4) a local copy would double disk I/O and space, so the network copy does it all."""
+        target, section = job.target, job.section
+        pairs = [(folder.src_rel, folder.dst_rel) for folder in folders]
+        reuse = target.inspect_archive_reuse(dst_root, staging, pairs)
+        for _, entry, reason in reuse.skipped:
+            self.steps.info(section, f"skipping archive {entry} ({reason}, not migrated)")
+        if reuse.resumed:
+            self.steps.info(section, f"resuming staged transfer ({', '.join(reuse.resumed)})")
+        if not reuse.reused:
+            return False, bool(reuse.resumed)
+        names = ", ".join(dst_rel for _, dst_rel, _ in reuse.reused)
+        if not reuse.cow:
+            self.steps.info(
+                section,
+                f"skipping archive reuse ({names}): filesystem does not support CoW reflinks",
+            )
+            return False, bool(reuse.resumed)
+        target.log(f"restore archive ({names})")
+        with self.steps.step(section, f"restore archive ({names})") as step:
+            cloned = target.clone_archive_parallel(
+                dst_root,
+                staging,
+                [(src_rel, entry) for src_rel, _, entry in reuse.reused],
+                on_progress=self._clone_progress(step, time.monotonic()),
+            )
+            step.result = f"{human_count(cloned)} files (reflink)"
+        return True, bool(reuse.resumed)
+
+    def _precopy_linked(self, job: _MigrateJob, undo: Undo) -> bool:
+        """The same for a single large mount that is a symlink on the source."""
+        if job.batches or len(job.streams) != 1:
+            return False
+        ((key, new_key),) = job.streams
+        real = self._symlink_of(job.op.source, job.src_dirs, key)
+        size = self._size_of(job.op.source, data_spec(job.src_dirs, key)) or 0
+        if not real or is_volume(new_key) or new_key in job.into_link or size < PRECOPY_THRESHOLD:
+            return False
+        source, target = job.source, job.target
+        root, rel = key_root_and_rel(job.dst_dirs, new_key)
+        name, staging = archive_name(key), _sync_staging(job.op.source, real)
+        with open_direct_rsync(
+            source.remote, real, (), target.remote, root, f"{staging}/{name}"
+        ) as channel:
+            if channel is None:
+                return False
+            self._rsync_passes(
+                job,
+                channel,
+                undo,
+                staging=(root, staging),
+                bytes_total=size,
+                verify=lambda: self._verify_files_match(
+                    f"{job.section}: {key_label(key)}",
+                    job.op.target,
+                    lambda: source.sums(real),
+                    lambda: target.sums(f"{root}/{staging}/{name}"),
+                ),
+            )
+        job.staged.append(_Staged(root, staging, name, _Folder(name, rel, new_key)))
+        job.streams.clear()
+        return True
 
     def _rsync_passes(
         self,
+        job: _MigrateJob,
         channel: DirectRsync,
-        nodes: Mapping[str, Node],
-        src: NodeWork,
-        op: Migrate,
-        running_stacks: Sequence[tuple[str, list[str]]],
         undo: Undo,
         *,
-        section: str,
-        label: str,
         staging: tuple[str, str],
         bytes_total: int | None,
         verify: Callable[[], object],
@@ -725,12 +982,11 @@ class Executor:
         """Copy over an open rsync channel into ``staging`` (root, folder under it), leaving the
         services stopped: a pre-copy while they run, then the delta; one pass when none runs.
         ``restored``: the staging folder was seeded from an archive."""
-        source, target = nodes[op.source], nodes[op.target]
         first_pass = 0
-        if running_stacks:
-            target.log(f"pre-copy {label}")
+        if job.running:
+            job.target.log(f"pre-copy {job.label}")
             first_pass = channel.source_epoch()
-            with self.steps.step(section, "pre-copy") as step:
+            with self.steps.step(job.section, "pre-copy") as step:
                 pre = channel.sync(
                     online=True,
                     delete=restored,
@@ -739,13 +995,13 @@ class Executor:
                     on_progress=self._rsync_progress(step, time.monotonic(), "direct"),
                 )
                 step.result = self._sync_summary(pre)
-            self._stop_migrating(source, src, running_stacks, undo, section=section, op=op)
+            self._stop_migrating(job, undo)
         # Only now: a pre-copy that was interrupted stays in place, to be resumed.
-        self._undo_staging(target, *staging, undo)
-        name = "final sync" if running_stacks else "sync"
-        target.log(f"{name} {label}")
-        with self.steps.step(section, name) as step:
-            if running_stacks:
+        self._undo_staging(job, *staging, undo)
+        name = "final sync" if job.running else "sync"
+        job.target.log(f"{name} {job.label}")
+        with self.steps.step(job.section, name) as step:
+            if job.running:
                 result = channel.sync(
                     delete=True,
                     checksum_since=max(first_pass - 2, 0),
@@ -761,335 +1017,96 @@ class Executor:
             if self.verify_files:
                 step.update("verifying files")
                 verify()
-            step.result = self._sync_summary(result, delta=bool(running_stacks))
+            step.result = self._sync_summary(result)
 
-    def _undo_staging(self, target: Node, root: str, staging: str, undo: Undo) -> None:
-        undo.append(
-            (
-                f"archive the partial copy on {target.name}",
-                partial(self._archive_if_there, target, root, staging, "incoming-failed"),
-            )
-        )
+    def _folders_size(self, job: _MigrateJob, root: str, rels: Sequence[str]) -> int:
+        return sum(self._size_of(job.op.source, f"{root}/{rel}") or 0 for rel in rels)
 
-    def _linked_empty(self, node: Node, root: str | Dirs, key: str) -> str:
-        """The folder ``key`` is a symlink to, when that folder is there and empty: prepared for
-        the data (on another disk, say), so the data goes into it and the link stays."""
-        real = self._symlink_of(node.name, root, key)
-        return real if real and node.exists(real) and not node.has_data(real) else ""
-
-    def _migrate(
-        self,
-        nodes: Mapping[str, Node],
-        by_node: Mapping[str, NodeWork],
-        op: Migrate,
-        index: int,
-        undo: Undo,
+    def _copy_folders(
+        self, job: _MigrateJob, src_root: str, dst_root: str, folders: Sequence[_Folder]
     ) -> None:
-        source, target = nodes[op.source], nodes[op.target]
-        src, dst = by_node[op.source], by_node[op.target]
-        src_dirs, dst_dirs = src.source_dirs, dst.desired.dirs
-        to_target = {old: new for new, old in op.renamed}
-        pairs = [(key, to_target.get(key, key)) for key in archived_keys(op.source_data)]
-        # Directory to directory: grouped by (src_root, dst_root) so each stays on its own root.
-        # Streamed one by one: a volume on either side, a symlinked source mount (its real
-        # directory is read, so the target gets a real folder), and a target that is a symlink to
-        # an empty folder (filled in place).
-        into_link = {
-            new: real for _, new in pairs if (real := self._linked_empty(target, dst_dirs, new))
-        }
-        streams = [
-            (k, new)
-            for k, new in pairs
-            if is_volume(k)
-            or is_volume(new)
-            or new in into_link
-            or self._symlink_of(op.source, src_dirs, k)
-        ]
-        dir_pairs = [pair for pair in pairs if pair not in streams]
-        label = f"{self._short_services(op.added)} ({op.source} → {op.target})"
-        section = f"migrate {label}"
+        source, target = job.source, job.target
+        rels = [folder.src_rel for folder in folders]
+        with self.steps.step(job.section, "copy") as step:
+            self._transfer(
+                step,
+                (source, src_root, rels),
+                (target, dst_root, job.staging),
+                self._folders_size(job, src_root, rels) or None,
+                verify=lambda: self._verify_files_match(
+                    job.section,
+                    job.op.target,
+                    lambda: source.checksums(src_root, rels),
+                    lambda: target.checksums(f"{dst_root}/{job.staging}", rels),
+                ),
+            )
+        job.staged += [_Staged(dst_root, job.staging, folder.src_rel, folder) for folder in folders]
 
-        stacks: dict[str, list[str]] = {}
-        for service in op.removed:
-            stacks.setdefault(src.old_stack_of[service], []).append(service_name(service))
-        running_stacks = [
-            (name, services) for name, services in stacks.items() if name in src.runtime.running
-        ]
+    def _copy_stream(self, job: _MigrateJob, key: str, new_key: str, undo: Undo) -> None:
+        source, target, src_dirs, dst_dirs = job.source, job.target, job.src_dirs, job.dst_dirs
+        if not self._data_there(source, src_dirs, key):
+            self.steps.info(
+                job.section, f"{key_label(key)} is not on {job.op.source}; nothing to copy"
+            )
+            return
+        spec = self._symlink_of(job.op.source, src_dirs, key) or mount_spec(src_dirs, key)
+        if is_volume(new_key) or new_key in job.into_link:
+            labels = compose_labels(job.dst.desired.state, new_key)
+            self._make_room(target, dst_dirs, new_key, labels, undo, job.dst)
+            dst_spec, folder = job.into_link.get(new_key) or volume_name(new_key), ""
+            dest = dst_spec
+        else:
+            dst_spec, rel = key_root_and_rel(dst_dirs, new_key)
+            name = archive_name(key)
+            folder = f"{job.staging}/{name}"
+            dest = f"{dst_spec}/{folder}"
+            job.staged.append(_Staged(dst_spec, job.staging, name, _Folder(name, rel, new_key)))
+        with self.steps.step(job.section, f"copy ({key_label(new_key)})") as step:
+            self._transfer(
+                step,
+                (source, spec, ()),
+                (target, dst_spec, folder),
+                self._size_of(job.op.source, data_spec(src_dirs, key)),
+                verify=lambda: self._verify_files_match(
+                    f"{job.section}: {key_label(key)}",
+                    job.op.target,
+                    lambda: source.sums(spec),
+                    lambda: target.sums(dest),
+                ),
+            )
 
-        # Group directory pairs by (src_root, dst_root) -> [(src_rel, dst_rel, dst_key), ...].
-        batches: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
-        for src_key, dst_key in dir_pairs:
-            s_root, s_rel = key_root_and_rel(src_dirs, src_key)
-            d_root, d_rel = key_root_and_rel(dst_dirs, dst_key)
-            batches.setdefault((s_root, d_root), []).append((s_rel, d_rel, dst_key))
-
-        # (dst_root, staging, staged_name, dst_rel, target_key): put in place below.
-        staged: list[tuple[str, str, str, str, str]] = []
-        stagings_used: list[tuple[str, str]] = []
-        stopped = False
-        default_staging = f".labctl/incoming/{op.source}-{self.stamp}-{index}"
-
-        # Large migrates: direct rsync with a deterministic staging dir (resumable on interrupt).
-        # Archives with reason=="migrated" are reused via parallel CoW reflink on CoW filesystems
-        # (ZFS/btrfs/XFS) without mutating the archive; non-CoW filesystems (ext4) stream straight
-        # over the network instead of doubling local disk I/O and space. When services are running
-        # on source, Pass 1 runs online before stopping and Pass 2 syncs only the delta.
-        copied_batches: set[tuple[str, str]] = set()
-        if len(batches) == 1:
-            ((src_root, dst_root), items) = next(iter(batches.items()))
-            src_rels = [s_rel for s_rel, _, _ in items]
-            keys_size = sum(self._size_of(op.source, src_root, r) or 0 for r in src_rels)
-            if keys_size >= PRECOPY_THRESHOLD:
-                sig = hashlib.sha256(",".join(sorted(src_rels)).encode()).hexdigest()[:12]
-                sync_staging = f".labctl/incoming/sync-{op.source}-{sig}"
-                rel_pairs = [(s_rel, d_rel) for s_rel, d_rel, _ in items]
-                with open_direct_rsync(
-                    source.remote, src_root, src_rels, target.remote, dst_root, sync_staging
-                ) as rsync_ch:
-                    if rsync_ch is not None:
-                        stagings_used.append((dst_root, sync_staging))
-                        reuse = target.inspect_archive_reuse(dst_root, sync_staging, rel_pairs)
-                        for _, entry, reason in reuse.skipped:
-                            self.steps.info(
-                                section,
-                                f"skipping archive {entry} ({reason}, not migrated)",
-                            )
-                        if reuse.resumed:
-                            self.steps.info(
-                                section,
-                                f"resuming staged transfer ({', '.join(reuse.resumed)})",
-                            )
-                        restored = False
-                        if reuse.reused:
-                            reused_names = ", ".join(dst_k for _, dst_k, _ in reuse.reused)
-                            if reuse.cow:
-                                clone_specs = [(src_k, entry) for src_k, _, entry in reuse.reused]
-                                target.log(f"restore archive ({reused_names})")
-                                with self.steps.step(
-                                    section, f"restore archive ({reused_names})"
-                                ) as restore_step:
-                                    started = time.monotonic()
-                                    cloned = target.clone_archive_parallel(
-                                        dst_root,
-                                        sync_staging,
-                                        clone_specs,
-                                        on_progress=self._clone_progress(restore_step, started),
-                                    )
-                                    restore_step.result = f"{human_count(cloned)} files (reflink)"
-                                restored = True
-                            else:
-                                self.steps.info(
-                                    section,
-                                    f"skipping archive reuse ({reused_names}): "
-                                    "filesystem does not support CoW reflinks",
-                                )
-                        known_total = None if (restored or reuse.resumed) else (keys_size or None)
-                        self._rsync_passes(
-                            rsync_ch,
-                            nodes,
-                            src,
-                            op,
-                            running_stacks,
-                            undo,
-                            section=section,
-                            label=label,
-                            staging=(dst_root, sync_staging),
-                            bytes_total=known_total,
-                            restored=restored,
-                            verify=lambda: self._verify_files_match(
-                                f"migrate {label}",
-                                op.target,
-                                lambda: source.checksums(src_root, src_rels),
-                                lambda: target.checksums(f"{dst_root}/{sync_staging}", src_rels),
-                            ),
-                        )
-                        stopped = True
-                        staged += [
-                            (dst_root, sync_staging, s_rel, d_rel, d_key)
-                            for s_rel, d_rel, d_key in items
-                        ]
-                        copied_batches.add((src_root, dst_root))
-
-        copied_streams: set[tuple[str, str]] = set()
-        if not batches and len(streams) == 1:
-            s_key, d_key = streams[0]
-            real_src = self._symlink_of(op.source, src_dirs, s_key)
-            if real_src and not is_volume(d_key) and d_key not in into_link:
-                precopy_size = self._size_of(op.source, src_dirs, s_key) or 0
-                if precopy_size >= PRECOPY_THRESHOLD:
-                    d_root, d_rel = key_root_and_rel(dst_dirs, d_key)
-                    name = archive_name(s_key)
-                    sig = hashlib.sha256(real_src.encode()).hexdigest()[:12]
-                    sync_staging = f".labctl/incoming/sync-{op.source}-{sig}"
-                    sync_dest = f"{sync_staging}/{name}"
-                    with open_direct_rsync(
-                        source.remote, real_src, (), target.remote, d_root, sync_dest
-                    ) as rsync_ch:
-                        if rsync_ch is not None:
-                            stagings_used.append((d_root, sync_staging))
-                            self._rsync_passes(
-                                rsync_ch,
-                                nodes,
-                                src,
-                                op,
-                                running_stacks,
-                                undo,
-                                section=section,
-                                label=label,
-                                staging=(d_root, sync_staging),
-                                bytes_total=precopy_size,
-                                verify=lambda: self._verify_files_match(
-                                    f"migrate {label}: {key_label(s_key)}",
-                                    op.target,
-                                    lambda: source.sums(real_src),
-                                    lambda: target.sums(f"{d_root}/{sync_dest}"),
-                                ),
-                            )
-                            stopped = True
-                            staged.append((d_root, sync_staging, name, d_rel, d_key))
-                            copied_streams.add((s_key, d_key))
-
-        if not stopped:
-            self._stop_migrating(source, src, running_stacks, undo, section=section, op=op)
-            target.log(f"copy {label}")
-        for d_root in dict.fromkeys(
-            [roots[1] for roots in batches if roots not in copied_batches]
-            + [
-                key_root_and_rel(dst_dirs, new)[0]
-                for k, new in streams
-                if (k, new) not in copied_streams and not is_volume(new) and new not in into_link
-            ]
-        ):
-            stagings_used.append((d_root, default_staging))
-            self._undo_staging(target, d_root, default_staging, undo)
-
-        for (src_root, dst_root), items in batches.items():
-            if (src_root, dst_root) in copied_batches:
-                continue
-            src_rels = [s_rel for s_rel, _, _ in items]
-            batch_size = sum(self._size_of(op.source, src_root, r) or 0 for r in src_rels)
-            with self.steps.step(section, "copy") as step:
-                started = time.monotonic()
-                result = transfer_data(
-                    source.remote,
-                    src_root,
-                    src_rels,
-                    target.remote,
-                    dst_root,
-                    default_staging,
-                    on_progress=self._bytes_progress(step, batch_size or None, started),
-                )
-                if self.verify_files:
-                    step.update("verifying files")
-                    self._verify_files_match(
-                        f"migrate {label}",
-                        op.target,
-                        lambda sr=src_root, rk=src_rels: source.checksums(sr, rk),  # type: ignore[misc]
-                        lambda dr=dst_root, rk=src_rels: target.checksums(  # type: ignore[misc]
-                            f"{dr}/{default_staging}", rk
-                        ),
-                    )
-                step.result = f"{human_size(result.bytes_transferred)} ({result.mode}, verified)"
-            staged += [
-                (dst_root, default_staging, s_rel, d_rel, d_key) for s_rel, d_rel, d_key in items
-            ]
-
-        for key, new_key in streams:
-            if (key, new_key) in copied_streams:
-                continue
-            spec = self._symlink_of(op.source, src_dirs, key) or mount_spec(src_dirs, key)
-            if not self._data_there(source, src_dirs, key):
-                self.steps.info(
-                    section,
-                    f"{key_label(key)} is not on {op.source}; nothing to copy",
-                )
-                continue
-            if is_volume(new_key) or new_key in into_link:
-                self._make_room(
-                    target,
-                    dst_dirs,
-                    new_key,
-                    compose_labels(dst.desired.state, new_key),
-                    undo,
-                    dst,
-                )
-                dst_spec, dst_folder = into_link.get(new_key) or volume_name(new_key), ""
-                dest = dst_spec
-            else:
-                d_root, d_rel = key_root_and_rel(dst_dirs, new_key)
-                name = archive_name(key)
-                dst_spec, dst_folder = d_root, f"{default_staging}/{name}"
-                dest = f"{d_root}/{default_staging}/{name}"
-                staged.append((d_root, default_staging, name, d_rel, new_key))
-            stream_size = self._size_of(op.source, src_dirs, key)
-            with self.steps.step(section, f"copy ({key_label(new_key)})") as step:
-                started = time.monotonic()
-                result = transfer_data(
-                    source.remote,
-                    spec,
-                    (),
-                    target.remote,
-                    dst_spec,
-                    dst_folder,
-                    on_progress=self._bytes_progress(step, stream_size, started),
-                )
-                if self.verify_files:
-                    step.update("verifying files")
-                    self._verify_files_match(
-                        f"migrate {label}: {key_label(key)}",
-                        op.target,
-                        lambda s=spec: source.sums(s),  # type: ignore[misc]
-                        lambda d=dest: target.sums(d),  # type: ignore[misc]
-                    )
-                step.result = f"{human_size(result.bytes_transferred)} ({result.mode}, verified)"
-
-        # Into place, after whatever is already at the target paths.
-        for dst_root, staging, name, dst_rel, new_key in staged:
-            state = target.data_state(dst_root, dst_rel)
-            if state == "data":
-                if not self.replace_stale:
-                    raise ApplyError(
-                        f"migrate {label}: {dst_root}/{dst_rel} already has data (--replace-stale)"
-                    )
-                aside = f"{dst_root}/{ARCHIVE_DIR}/{dst_rel}-{self.stamp}"
-                back = target.move(f"{dst_root}/{dst_rel}", aside)
-                undo.append((f"restore {new_key} on {op.target}", back))
-                self._sidecar(target, dst_root, new_key, "replaced", dst.old_services)
-            elif state == "empty":
-                target.helper(dst_root, 'rmdir "/x/$1"', dst_rel)
-                undo.append(
-                    (
-                        f"recreate {new_key} on {op.target}",
-                        partial(target.helper, dst_root, 'mkdir -p "/x/$1"', dst_rel),
-                    )
-                )
-            target.log(f"place {new_key}")
-            final = f"{dst_root}/{dst_rel}"
-            target.move(f"{dst_root}/{staging}/{name}", final)
+    def _into_place(self, job: _MigrateJob, undo: Undo) -> None:
+        """The staged copies to their own paths, after whatever is there already."""
+        target = job.target
+        for staged in job.staged:
+            root, rel, key = staged.root, staged.folder.dst_rel, staged.folder.dst_key
+            self._clear(target, root, rel, undo, job.dst, key=key)
+            target.log(f"place {key}")
+            target.move(f"{root}/{staged.staging}/{staged.name}", f"{root}/{rel}")
             undo.append(
                 (
-                    f"archive the copy of {new_key} on {op.target}",
+                    f"archive the copy of {key} on {target.name}",
                     partial(
                         target.move,
-                        final,
-                        f"{dst_root}/{ARCHIVE_DIR}/{dst_rel}-failed-{self.stamp}",
+                        f"{root}/{rel}",
+                        f"{root}/{ARCHIVE_DIR}/{rel}-failed-{self.stamp}",
                     ),
                 )
             )
-        for dst_root, staging in dict.fromkeys(stagings_used):
-            if target.exists(f"{dst_root}/{staging}"):
-                target.helper(dst_root, 'find "/x/$1" -depth -type d -empty -delete', staging)
+        for root, staging in job.stagings:
+            if target.exists(f"{root}/{staging}"):
+                target.helper(root, 'find "/x/$1" -depth -type d -empty -delete', staging)
 
-    def _data_there(self, node: Node, root: str | Dirs, key: str) -> bool:
+    def _data_there(self, node: Node, dirs: Dirs, key: str) -> bool:
         if is_volume(key):
             return node.volume_exists(volume_name(key))
-        base, rel = key_root_and_rel(root, key)
+        base, rel = key_root_and_rel(dirs, key)
         return node.exists(f"{base}/{rel}")
 
     def _make_room(
         self,
         node: Node,
-        root: str | Dirs,
+        dirs: Dirs,
         key: str,
         labels: Mapping[str, str],
         undo: Undo,
@@ -1100,17 +1117,18 @@ class Executor:
         symlink to an empty folder stays, and undo empties that folder again."""
         if is_volume(key):
             name = volume_name(key)
-            vol_root = root.primary_root if isinstance(root, Dirs) else root
             if node.volume_exists(name):
                 if not node.has_data(name):
                     return  # empty: compose (or Docker) made it; used as it is
                 self._refuse_stale(node, key)
-                self._archive_volume(node, vol_root, name, "replaced", work.old_services, undo)
+                self._archive_volume(
+                    node, dirs.primary_root, name, "replaced", work.old_services, undo
+                )
                 self.steps.note(f"{node.name}: volume {name} was in the way; archived")
             node.volume_create(name, labels)
             undo.append((f"remove volume {name} on {node.name}", partial(node.volume_remove, name)))
             return
-        real = self._linked_empty(node, root, key)
+        real = self._linked_empty(node, dirs, key)
         if real:
             undo.append(
                 (
@@ -1119,7 +1137,7 @@ class Executor:
                 )
             )
             return
-        base, rel = key_root_and_rel(root, key)
+        base, rel = key_root_and_rel(dirs, key)
         self._clear(node, base, rel, undo, work, key=key)
         node.helper(base, 'mkdir -p "/x/$1"', rel)
         undo.append(
@@ -1219,25 +1237,18 @@ class Executor:
                 )
             else:
                 with self.steps.step(op.node, f"restore {label} ({key_label(key)})") as step:
-                    started = time.monotonic()
-                    result = transfer_data(
-                        source.remote,
-                        archived,
-                        (),
-                        target.remote,
-                        spec,
-                        on_progress=self._bytes_progress(step, None, started),
-                    )
-                    if self.verify_files:
-                        step.update("verifying files")
-                        self._verify_files_match(
+                    self._transfer(
+                        step,
+                        (source, archived, ()),
+                        (target, spec, ""),
+                        None,
+                        verify=partial(
+                            self._verify_files_match,
                             f"restore {label}: {entry}",
                             op.node,
-                            lambda a=archived: source.sums(a),  # type: ignore[misc]
-                            lambda s=spec: target.sums(s),  # type: ignore[misc]
-                        )
-                    step.result = (
-                        f"{human_size(result.bytes_transferred)} ({result.mode}, verified)"
+                            partial(source.sums, archived),
+                            partial(target.sums, spec),
+                        ),
                     )
 
     def _archive_volume(
@@ -1338,7 +1349,7 @@ class Executor:
 
     def _node(self, node: Node, work: NodeWork, undo: Undo) -> None:
         desired = work.desired
-        home = desired.dirs.deploy_dir
+        home, old_home = desired.dirs.deploy_dir, work.old_dirs.deploy_dir
         wanted = list(desired.state.stacks.values())
         was_up, start = work.runtime.running, work.runtime.start
 
@@ -1349,8 +1360,8 @@ class Executor:
         for stack in reversed(stopping):
             node.log(f"down {stack.name}")
             with self.steps.step(work.node, f"down {stack.name}") as step:
-                node.compose(work.old_home, stack, "down", watch=step.update)
-            undo.append(self._as_before(node, work.old_home, stack, stack.name in was_up, work))
+                node.compose(old_home, stack, "down", watch=step.update)
+            undo.append(self._as_before(node, old_home, stack, stack.name in was_up, work))
 
         # b. Moves. A volume rename is a copy; the old side is archived with the rest (phase 3).
         for move in work.moves:
@@ -1409,6 +1420,7 @@ class Executor:
             if stack.name in skip_up:
                 continue
             node.log(f"up {stack.name}")
+            self._brought_up.add((work.node, stack.name))
             if stack.name not in had_containers:  # a new stack goes again; others are restored
                 undo.append((f"down {stack.name}", partial(node.compose, home, stack, "down")))
             services = desired.state.services_in(stack.name)
@@ -1628,6 +1640,11 @@ class Executor:
         self.recorded.append(work.node)
 
 
+def _sync_staging(source: str, what: str) -> str:
+    """The staging folder of a pre-copy: the same for the same data, so it can be resumed."""
+    return f".labctl/incoming/sync-{source}-{hashlib.sha256(what.encode()).hexdigest()[:12]}"
+
+
 def _whatever_the_terminal(say: Callable[[str], None]) -> Callable[[str], None]:
     """``say`` for a rollback: a closed terminal or pipe (rich exits on a broken one) must not stop
     it."""
@@ -1642,15 +1659,17 @@ def _whatever_the_terminal(say: Callable[[str], None]) -> Callable[[str], None]:
 
 
 def _service_replicas(desired: Desired, stack: str, service: str) -> int:
-    """Desired container count for ``service`` from ``deploy.replicas`` (default 1)."""
+    """Desired container count for ``service``: ``scale`` or ``deploy.replicas`` (default 1)."""
     cfg = ((desired.configs.get(stack) or {}).get("services") or {}).get(service)
     if not isinstance(cfg, Mapping):
         return 1
     deploy = cfg.get("deploy")
-    if isinstance(deploy, Mapping):
-        replicas = deploy.get("replicas")
-        if isinstance(replicas, int) and not isinstance(replicas, bool):
-            return max(0, replicas)
+    for count in (
+        cfg.get("scale"),
+        deploy.get("replicas") if isinstance(deploy, Mapping) else None,
+    ):
+        if isinstance(count, int) and not isinstance(count, bool):
+            return max(0, count)
     return 1
 
 

@@ -345,7 +345,7 @@ def collect(
             is planned as of its latest apply tag.
         secrets (Secrets):
             The values for ``_SECRET_`` variables.
-        prompt (Prompt | None):
+        prompt (EnvPrompt | None):
             Asks for missing node.env values and secrets (None: no terminal, placeholders).
         repo (ConfigRepo):
             The lab config.

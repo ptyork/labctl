@@ -27,7 +27,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -186,97 +186,41 @@ def make_clone_bars(done: int, total: int, elapsed: float) -> tuple[ProgressBar,
     return tuple(bars)
 
 
-def format_progress(done: int, total: int | None, elapsed: float, mode: str = "") -> str:
-    """Human-readable single-line transfer progress (bytes, rate, ETA, transport mode)."""
-    parts: list[str] = []
-    if total and total > 0:
-        shown = min(done, total)
-        pct = int(shown * 100 / total)
-        parts.append(f"{human_size(shown)} / {human_size(total)} ({pct}%)")
-    else:
-        parts.append(human_size(done))
-    if elapsed >= 0.5 and done > 0:
-        rate = done / elapsed
-        parts.append(f"{human_size(int(rate))}/s")
-        if total and total > done and rate > 0:
-            eta = int((total - done) / rate)
-            parts.append(f"~{format_elapsed(eta)} left")
-    summary = " · ".join(parts)
-    return f"{summary} ({mode})" if mode else summary
-
-
 def _parse_dd_bytes(line: str) -> int | None:
     match = _DD_BYTES.search(line)
     return int(match.group(1)) if match else None
 
 
-def _parse_rsync_bytes(line: str) -> int | None:
-    match = _RSYNC_BYTES.match(line)
-    return int(match.group(1).replace(",", "")) if match else None
+def _count(text: str) -> int:
+    return int(text.replace(",", ""))
 
 
 def parse_rsync_progress(line: str, prev: TransferProgress) -> TransferProgress | None:
     """Parse one filtered ``rsync --info=progress2,flist2,name2`` line into ``TransferProgress``."""
     stripped = line.strip()
-    flist_done = _RSYNC_FLIST_DONE.match(stripped)
-    if flist_done:
-        return TransferProgress(
-            bytes_done=prev.bytes_done,
-            bytes_total=prev.bytes_total,
-            files_done=0,
-            files_total=int(flist_done.group(1).replace(",", "")),
-            files_transferred=prev.files_transferred,
-            phase="syncing",
-        )
-    flist_scan = _RSYNC_FLIST_SCAN.match(stripped)
-    if flist_scan:
-        return TransferProgress(
-            bytes_done=prev.bytes_done,
-            bytes_total=prev.bytes_total,
-            files_done=0,
-            files_total=int(flist_scan.group(1).replace(",", "")),
-            files_transferred=prev.files_transferred,
-            phase="scanning",
-        )
-    chk_count = _RSYNC_CHK_COUNT.match(stripped)
-    if chk_count:
-        checked = int(chk_count.group(1))
-        total = prev.files_total
-        done = max(prev.files_done, checked)
-        if total is not None:
-            done = min(done, total)
-        return TransferProgress(
-            bytes_done=prev.bytes_done,
-            bytes_total=prev.bytes_total,
-            files_done=done,
-            files_total=total,
-            files_transferred=prev.files_transferred,
-            phase="syncing",
-            incremental=prev.incremental,
-        )
-    bmatch = _RSYNC_BYTES.match(line)
-    if not bmatch:
+    for pattern, phase in ((_RSYNC_FLIST_DONE, "syncing"), (_RSYNC_FLIST_SCAN, "scanning")):
+        if found := pattern.match(stripped):
+            total = _count(found.group(1))
+            return replace(prev, files_done=0, files_total=total, phase=phase, incremental=False)
+    if checked := _RSYNC_CHK_COUNT.match(stripped):
+        done = max(prev.files_done, int(checked.group(1)))
+        if prev.files_total is not None:
+            done = min(done, prev.files_total)
+        return replace(prev, files_done=done, phase="syncing")
+    sent = _RSYNC_BYTES.match(line)
+    if not sent:
         return None
-    bytes_done = int(bmatch.group(1).replace(",", ""))
-    files_done = prev.files_done
-    files_total = prev.files_total
-    files_xfr = prev.files_transferred
-    incremental = prev.incremental
+    now = replace(prev, bytes_done=_count(sent.group(1)), phase="syncing")
     chk = _RSYNC_CHK.search(line)
-    if chk:
-        files_xfr = int(chk.group(1))
-        incremental = chk.group(2) == "ir"
-        rem, total = int(chk.group(3)), int(chk.group(4))
-        files_total = total
-        files_done = max(prev.files_done, max(total - rem, 0))
-    return TransferProgress(
-        bytes_done=bytes_done,
-        bytes_total=prev.bytes_total,
-        files_done=files_done,
-        files_total=files_total,
-        files_transferred=files_xfr,
-        phase="syncing",
-        incremental=incremental,
+    if not chk:
+        return now
+    left, total = int(chk.group(3)), int(chk.group(4))
+    return replace(
+        now,
+        files_transferred=int(chk.group(1)),
+        files_total=total,
+        files_done=max(prev.files_done, total - left),
+        incremental=chk.group(2) == "ir",
     )
 
 

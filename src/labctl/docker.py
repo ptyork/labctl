@@ -250,8 +250,11 @@ _TAR = ["--numeric-owner", "--xattrs", "--acls", "--sparse"]
 SRC_SHA256_MARK = "@@LABCTL_SRC_SHA256@@"
 DST_SHA256_MARK = "@@LABCTL_DST_SHA256@@"
 
-# Stream a tar archive to stdout while hashing the exact byte stream in RAM (zero extra disk I/O).
-_TAR_OUT_HASHED = f"""\
+
+def _hashed(pipeline: str, mark: str) -> str:
+    """Run ``pipeline``, hashing what its ``tee "$f"`` passes on in RAM (no extra disk I/O); the
+    sum is printed on stderr after ``mark``."""
+    return f"""\
 set -euo pipefail
 f=$(mktemp -u)
 mkfifo "$f"
@@ -259,49 +262,27 @@ h=$(mktemp)
 trap 'rm -f "$f" "$h"' EXIT
 sha256sum < "$f" > "$h" &
 hp=$!
-tar -C /src {" ".join(_TAR)} -cpf - "$@" | tee "$f"
+{pipeline}
 wait "$hp"
-printf '{SRC_SHA256_MARK} %s\\n' "$(cut -d' ' -f1 "$h")" >&2
+printf '{mark} %s\\n' "$(cut -d' ' -f1 "$h")" >&2
 """
 
-# Same, with 1-second byte-count progress ticks on stderr (for direct node-to-node transfer).
-_TAR_OUT_HASHED_PROGRESS = f"""\
-set -euo pipefail
-f=$(mktemp -u)
-mkfifo "$f"
-h=$(mktemp)
-trap 'rm -f "$f" "$h"' EXIT
-sha256sum < "$f" > "$h" &
-hp=$!
-tar -C /src {" ".join(_TAR)} -cpf - "$@" | tee "$f" | dd bs=262144 status=progress
-wait "$hp"
-printf '{SRC_SHA256_MARK} %s\\n' "$(cut -d' ' -f1 "$h")" >&2
-"""
 
-# Extract a tar archive from stdin while hashing the exact byte stream in RAM.
-_TAR_IN_HASHED = f"""\
-set -euo pipefail
-f=$(mktemp -u)
-mkfifo "$f"
-h=$(mktemp)
-trap 'rm -f "$f" "$h"' EXIT
-sha256sum < "$f" > "$h" &
-hp=$!
+_TAR_OUT = f"""tar -C /src {" ".join(_TAR)} -cpf - "$@" | tee "$f\""""
+_TAR_PROGRESS = " | dd bs=262144 status=progress"  # byte counts on stderr, each second
+_TAR_IN = f"""\
 dst=/dst
 if [ -n "$1" ]; then
   dst="/dst/$1"
   mkdir -p "$dst"
 fi
-tee "$f" | tar -C "$dst" {" ".join(_TAR)} -xpf -
-wait "$hp"
-printf '{DST_SHA256_MARK} %s\\n' "$(cut -d' ' -f1 "$h")" >&2
-"""
+tee "$f" | tar -C "$dst" {" ".join(_TAR)} -xpf -"""
 
 
 def tar_out_hashed(spec: str, *paths: str, node: str = "", progress: bool = False) -> list[str]:
     """Stream tar to stdout and emit ``SRC_SHA256_MARK <hex>`` on stderr (in-flight verify)."""
     names = ["--", *paths] if paths else ["."]
-    script = _TAR_OUT_HASHED_PROGRESS if progress else _TAR_OUT_HASHED
+    script = _hashed(_TAR_OUT + (_TAR_PROGRESS if progress else ""), SRC_SHA256_MARK)
     return [
         "docker", "run", "--rm", "-v", f"{spec}:/src:ro", helper_image(node),
         "bash", "-c", script, "bash", *names,
@@ -312,7 +293,7 @@ def tar_in_hashed(spec: str, folder: str = "", *, node: str = "") -> list[str]:
     """Extract tar from stdin and emit ``DST_SHA256_MARK <hex>`` on stderr (in-flight verify)."""
     return [
         "docker", "run", "--rm", "-i", "-v", f"{spec}:/dst", helper_image(node),
-        "bash", "-c", _TAR_IN_HASHED, "bash", folder,
+        "bash", "-c", _hashed(_TAR_IN, DST_SHA256_MARK), "bash", folder,
     ]  # fmt: skip
 
 
@@ -352,49 +333,3 @@ def copy(source: str, target: str, *, node: str = "") -> list[str]:
         "docker", "run", "--rm", "-v", f"{source}:/s:ro", "-v", f"{target}:/d", helper_image(node),
         "bash", "-o", "pipefail", "-c", f"tar -C /s {tar} -cpf - . | tar -C /d {tar} -xpf -",
     ]  # fmt: skip
-
-
-def tar_out(spec: str, *paths: str, node: str = "") -> list[str]:
-    """
-    Write a tar of data to stdout, in the helper (the sending end of a relay).
-
-    Args:
-        spec (str):
-            What is read, mounted read-only: a host directory, or a volume's name.
-        *paths (str):
-            The paths under it to take (default: everything in it).
-        node (str):
-            Node name for per-node helper image lookup (default: "").
-
-    Returns:
-        list[str]:
-            The command.
-    """
-    names = ["--", *paths] if paths else ["."]
-    return [
-        "docker", "run", "--rm", "-v", f"{spec}:/src:ro", helper_image(node),
-        "tar", "-C", "/src", *_TAR, "-cpf", "-", *names,
-    ]  # fmt: skip
-
-
-def tar_in(spec: str, folder: str = "", *, node: str = "") -> list[str]:
-    """
-    Extract a tar from stdin, in the helper (the receiving end of a relay).
-
-    Args:
-        spec (str):
-            Where it goes: a host directory, or a volume's name.
-        folder (str):
-            A folder under it to extract into, made if needed (default: ``spec`` itself).
-        node (str):
-            Node name for per-node helper image lookup (default: "").
-
-    Returns:
-        list[str]:
-            The command.
-    """
-    run = ["docker", "run", "--rm", "-i", "-v", f"{spec}:/dst", helper_image(node)]
-    if not folder:
-        return [*run, "tar", "-C", "/dst", *_TAR, "-xpf", "-"]
-    extract = 'mkdir -p "/dst/$1" && tar -C "/dst/$1" ' + " ".join(_TAR) + " -xpf -"
-    return [*run, "sh", "-c", extract, "sh", folder]

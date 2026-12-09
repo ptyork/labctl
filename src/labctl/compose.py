@@ -33,7 +33,7 @@ class ComposeError(Exception):
 def reduce_stacks(
     node: str,
     resolved: Sequence[tuple[Stack, Mapping[str, Any]]],
-    appdata_dir: str | Dirs,
+    dirs: Dirs,
     running: Collection[str] | None = None,
     deploy_dir: str = "",
     files: Mapping[str, str] | None = None,
@@ -46,8 +46,8 @@ def reduce_stacks(
             The node's name.
         resolved (Sequence[tuple[Stack, Mapping[str, Any]]]):
             Each stack, with its resolved config.
-        appdata_dir (str):
-            The node's APPDATA_DIR: bind mounts under it are data.
+        dirs (Dirs):
+            The node's managed dirs: bind mounts under them are data.
         running (Collection[str] | None):
             On a node, the projects that have containers there: an unstarted leftover stack file
             defining the same service (same config or overlapping data) as a running stack yields
@@ -62,7 +62,7 @@ def reduce_stacks(
     volumes: dict[str, Volume] = {}
     networks: list[Network] = []
     for stack, config in resolved:
-        one = reduce_config(node, config, appdata_dir, stack, deploy_dir=deploy_dir, files=files)
+        one = reduce_config(node, config, dirs, stack, deploy_dir=deploy_dir, files=files)
         for volume in one.volumes.values():
             # An owning stack's definition (external=False) beats an external: true reference.
             prev = volumes.get(volume.name)
@@ -110,7 +110,7 @@ def _same_service_running(
 def reduce_config(
     node: str,
     config: Mapping[str, Any],
-    appdata_dir: str | Dirs,
+    dirs: Dirs,
     stack: Stack | None = None,
     deploy_dir: str = "",
     files: Mapping[str, str] | None = None,
@@ -130,8 +130,8 @@ def reduce_config(
             The node's name.
         config (Mapping[str, Any]):
             The stack's resolved config (``docker compose config --format json``).
-        appdata_dir (str):
-            The node's APPDATA_DIR: bind mounts under it are data.
+        dirs (Dirs):
+            The node's managed dirs: bind mounts under them are data.
         stack (Stack | None):
             The stack (default: one named like the config, no files recorded).
 
@@ -141,12 +141,7 @@ def reduce_config(
     """
     stack = stack or Stack(str(config.get("name", "")), ())
     resolved: Mapping[str, Any] = config.get("services") or {}
-    if isinstance(appdata_dir, Dirs):
-        roots = appdata_dir.roots
-        primary_var = appdata_dir.primary_root_var
-    else:
-        roots = (("APPDATA_DIR", appdata_dir),)
-        primary_var = "APPDATA_DIR"
+    roots, primary_var = dirs.roots, dirs.primary_root_var
     declared: Mapping[str, Any] = config.get("volumes") or {}
 
     services: list[Service] = []
