@@ -1223,7 +1223,7 @@ class Executor:
                 )
                 continue
             self._make_room(target, dirs, key, compose_labels(work.desired.state, key), undo, work)
-            spec = mount_spec(dirs, key)
+            spec = into_link or mount_spec(dirs, key)
             if op.source == op.node:
                 target.copy(archived, spec)
                 sent = source.sums(archived)

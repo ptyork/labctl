@@ -28,7 +28,7 @@ from labctl.compose import reduce_config
 from labctl.envfile import CompiledEnv
 from labctl.layout import archive_path
 from labctl.moves import APPDATA, DATA, HOME, Move
-from labctl.planner import Add, Migrate, Restore, Update
+from labctl.planner import Add, Migrate, Restore, Update, archived_keys, make_plan
 from labctl.remote import Remote
 from labctl.state import Dirs, NodeState, Service, key_label
 from labctl.text import human_size
@@ -735,6 +735,20 @@ def check_app_move(have: Sequence[str], want: Sequence[str]) -> list[Finding]:
     move = Migrate(tuple(have), "frodo", "cirdan", ("app",), ("app",))
     recorded = {"frodo": source.state, "cirdan": NodeState.of("cirdan")}
     return check_paths([move], {"frodo": source, "cirdan": target}, recorded)[0]
+
+
+def test_a_file_in_a_folder_the_migrate_copies_is_not_missing(fake_probe: FakeProbe) -> None:
+    """The target mounts all of app/, so all of it is copied, not only what the source mounted."""
+    for folder in ("app", "app/config"):
+        fake_probe["frodo"][f"{ROOT_A}/{folder}"] = PathInfo("dir", 10)
+    want = ["app", "app/acme.json"]
+    source, target = binds("frodo", ROOT_A, "app/config"), binds("cirdan", ROOT_B, *want)
+    nodes = {"frodo": NodeState.of("frodo"), "cirdan": target.state}
+    recorded = {"frodo": source.state, "cirdan": NodeState.of("cirdan")}
+    (move,) = make_plan(nodes, recorded).operations
+    assert isinstance(move, Migrate) and archived_keys(move.source_data) == ("app",)
+    findings, _ = check_paths([move], {"frodo": source, "cirdan": target}, recorded)
+    assert not any("looks like a file" in finding.message for finding in findings)
 
 
 def test_a_symlinked_mount_inside_another_mount_blocks(fake_probe: FakeProbe) -> None:

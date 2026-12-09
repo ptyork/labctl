@@ -398,7 +398,7 @@ def check_paths(
         }
         for node in results
     }
-    arriving = _arriving(operations, desired, recorded)
+    arriving = _arriving(operations, desired)
     for op in operations:
         findings.extend(_findings_for(op, desired, recorded, planned, replace_stale, arriving))
     needed = space_needed(operations, moves, desired, recorded, results, planned)
@@ -1243,21 +1243,14 @@ def _file_binds(desired: Desired, service: str) -> list[str]:
 
 
 def _arriving(
-    operations: Sequence[Operation],
-    desired: Mapping[str, Desired],
-    recorded: Mapping[str, NodeState | None],
+    operations: Sequence[Operation], desired: Mapping[str, Desired]
 ) -> dict[str, set[str]]:
     """Node -> the paths migrates and restores put there before anything starts."""
     found: dict[str, set[str]] = {}
     for op in operations:
         match op:
-            case Migrate(_, source, target, removed):
-                state = recorded.get(source)
-                have = state.services if state else {}
-                node, keys = (
-                    target,
-                    [k for s in removed if s in have for k in have[s].data_paths if k in op.data],
-                )
+            case Migrate(data, _, node):
+                keys = [key for key in data if not is_volume(key)]
             case Restore(_, node, entries=entries):
                 keys = [key for _, key in entries if not is_volume(key)]
             case _:
