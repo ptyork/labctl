@@ -83,7 +83,7 @@ from labctl.progress import Progress, Step, format_elapsed
 from labctl.remote import node_remote
 from labctl.repo import tag_name
 from labctl.runtime import NodeRuntime
-from labctl.stack import Snapshot, container_changes, not_up_again, ps_rows
+from labctl.stack import Snapshot, container_changes, not_up_again, parse_restarts, ps_rows
 from labctl.state import (
     Dirs,
     NodeState,
@@ -115,6 +115,10 @@ from labctl.transfer import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Seconds a container without a healthcheck must have run before anything is archived: one that
+# crashes as it starts is running for a moment first.
+STEADY = 5
 
 # $1: DEPLOY_DIR, then the names to set aside. The bundle is in .labctl/incoming.
 _SWAP_IN = """\
@@ -473,6 +477,7 @@ class Executor:
         self.rolled_back = False
         self._migrated_down = []
         self._stack_up_at = {}
+        self._brought_up = set()
         try:
             for work in changes:
                 self.before[work.node] = nodes[work.node].snapshot()
@@ -485,6 +490,8 @@ class Executor:
                     self._restore(nodes, by_node, restore, undo)
                 for work in changes:
                     self._node(nodes[work.node], work, undo)
+                for work in changes:
+                    self._stays_up(nodes[work.node], work)
                 for work in changes:
                     self._archive(nodes[work.node], work, undo)
             self.say("")
@@ -1484,9 +1491,26 @@ class Executor:
             if node.sums(source) != node.sums(target):
                 raise ApplyError(f"{work.node}: the copy {label} differs from the original")
 
-    def _wait_up(self, node: Node, work: NodeWork, stack: Stack, step: Step) -> None:
-        """Until every service of the stack runs (healthy, where it has a healthcheck) or, for
-        one-shot services, exited cleanly; services left created and not started are skipped."""
+    def _stays_up(self, node: Node, work: NodeWork) -> None:
+        """The stacks brought up are still up, and not only for a moment. Once, after every stack
+        on every node: most have run long enough by then."""
+        stacks = [
+            stack
+            for stack in work.desired.state.stacks.values()
+            if (work.node, stack.name) in self._brought_up
+        ]
+        if stacks:
+            with self.steps.step(work.node, "check that everything stays up") as step:
+                for stack in stacks:
+                    self._wait_up(node, work, stack, step, steady=STEADY)
+                step.result = ""
+
+    def _wait_up(
+        self, node: Node, work: NodeWork, stack: Stack, step: Step, steady: int = 0
+    ) -> None:
+        """Until every service of the stack runs (healthy, where it has a healthcheck; else for
+        ``steady`` seconds) or, for one-shot services, exited cleanly; services left created and
+        not started are skipped."""
         home = work.desired.dirs.deploy_dir
         held = work.runtime.held_in(stack.name)
         replicas = {
@@ -1496,7 +1520,8 @@ class Executor:
         }
         expected = [name for name, count in replicas.items() if count > 0]
         one_shot = _one_shot_services(work.desired, stack.name)
-        deadline = time.monotonic() + self.wait
+        wait = max(self.wait, steady)
+        deadline = time.monotonic() + wait
         while True:
             pending, failed = [], []
             completed = 0
@@ -1507,6 +1532,10 @@ class Executor:
             by_service: dict[str, list[dict[str, Any]]] = {}
             for row in ps_rows(ps):
                 by_service.setdefault(str(row["Service"]), []).append(row)
+            ages: dict[str, tuple[int, int]] = {}  # container -> (restarts, seconds up)
+            if steady:
+                names = [str(row["Name"]) for rows in by_service.values() for row in rows]
+                ages = parse_restarts(node.run("sh", "-c", docker.RESTARTS, "sh", *names))
             for service in expected:
                 rows = by_service.get(service, [])
                 if not rows:
@@ -1534,6 +1563,11 @@ class Executor:
                         svc_failed.append(f"{service} ({detail})")
                     elif state != "running" or health not in ("", "healthy"):
                         svc_pending.append(f"{service} ({state or 'no container'})")
+                    elif not health and steady:
+                        restarts, up_for = ages.get(str(row["Name"]), (0, 0))
+                        if up_for < steady:
+                            again = f", restarts: {restarts}" if restarts else ""
+                            svc_pending.append(f"{service} (up {up_for}s{again})")
                 if svc_failed:
                     failed.extend(svc_failed)
                 elif svc_pending:
@@ -1552,7 +1586,7 @@ class Executor:
                 step.result = running
                 return
             if time.monotonic() > deadline:
-                raise ApplyError(f"{work.node}: not up after {self.wait}s: {', '.join(pending)}")
+                raise ApplyError(f"{work.node}: not up after {wait}s: {', '.join(pending)}")
             step.update(f"{running}, waiting for {', '.join(pending)}")
             time.sleep(2)
 

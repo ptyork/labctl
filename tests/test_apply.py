@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from conftest import needs_docker
 
+from labctl import docker
 from labctl.apply import (
     ApplyError,
     Executor,
@@ -68,12 +69,18 @@ class FakeNode:
     def run(self, *args: str, cwd: str = "/") -> str:
         if "ps" in args:
             return "\n".join(
-                json.dumps({"Service": name, "State": "running", "Health": ""})
+                json.dumps({"Name": name, "Service": name, "State": "running", "Health": ""})
                 for name in ("plex", "heimdall", "dozzle", "fileflows", "pg")
+            )
+        if docker.RESTARTS in args:  # every container: restarted ``restarts`` times, up since then
+            names = args[args.index("sh", 1) + 1 :]
+            return f"{self.now}\n" + "\n".join(
+                f"/{name} {self.restarts} 1970-01-01T00:01:40Z" for name in names
             )
         self._call(" ".join(args))
         return ""
 
+    now, restarts = 1000, 0  # the node's clock (the containers started at 100)
     snapshots: list[Snapshot] = []  # what snapshot() returns, in turn (then the last again)
 
     def snapshot(self) -> Snapshot:
@@ -438,6 +445,7 @@ def test_each_step_is_marked_and_the_commit_is_asked_only_once_all_applied(tmp_p
         "[green]✓[/] cirdan: down docker",
         "[green]✓[/] cirdan: files",
         "[green]✓[/] cirdan: up homelab-cirdan: 1/1 running",
+        "[green]✓[/] cirdan: check that everything stays up",
         "[green]✓[/] cirdan: archive: sonarr/",
         "",
         "[green]✓[/] cirdan: applied",
@@ -1053,7 +1061,7 @@ def test_wait_up_accepts_clean_one_shot_exit_and_rejects_failures(tmp_path: Path
 
         def run(self, *args: str, cwd: str = "/") -> str:
             if "ps" in args:
-                return "\n".join(json.dumps(r) for r in self._rows)
+                return "\n".join(json.dumps({"Name": r["Service"], **r}) for r in self._rows)
             return super().run(*args, cwd=cwd)
 
     configs = {
@@ -1106,6 +1114,40 @@ def test_wait_up_accepts_clean_one_shot_exit_and_rejects_failures(tmp_path: Path
         run(bad_plex, job)
 
 
+def test_a_service_that_does_not_stay_up_is_rolled_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Running when its stack came up, then crashed, or restarted over and over: nothing is
+    archived."""
+    clock = [0.0]
+    monkeypatch.setattr("labctl.apply.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        "labctl.apply.time.sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    )
+
+    class Crashes(FakeNode):
+        looks = 0
+
+        def run(self, *args: str, cwd: str = "/") -> str:
+            if "ps" not in args:
+                return super().run(*args, cwd=cwd)
+            self.looks += 1
+            state = {"State": "running"} if self.looks == 1 else {"State": "exited", "ExitCode": 1}
+            return json.dumps({"Name": "plex", "Service": "plex", "Health": "", **state})
+
+    job = work(tmp_path, archive=("heimdall",))
+    crashes = Crashes()
+    with pytest.raises(ApplyError, match=r"not running: plex \(exited \(1\)\)"):
+        run(crashes, job)
+
+    loops = FakeNode()
+    loops.now, loops.restarts = 101, 4
+    with pytest.raises(ApplyError, match=r"not up after 5s: plex \(up 1s, restarts: 4\)"):
+        run(loops, job)
+    for node in (crashes, loops):
+        assert not any("heimdall" in call for call in node.calls)
+
+
 def test_external_volume_is_never_removed_during_archive(tmp_path: Path) -> None:
     node = FakeNode()
     node.volumes = {"shared_db": True}
@@ -1134,7 +1176,7 @@ def test_wait_up_checks_all_replicas_and_skips_zero_replicas(tmp_path: Path) -> 
 
         def run(self, *args: str, cwd: str = "/") -> str:
             if "ps" in args:
-                return "\n".join(json.dumps(r) for r in self._rows)
+                return "\n".join(json.dumps({"Name": r["Service"], **r}) for r in self._rows)
             return super().run(*args, cwd=cwd)
 
     configs = {
